@@ -37,6 +37,45 @@ static SYNC_RUN_MUTEX: TokioMutex<()> = TokioMutex::const_new(());
 /// JWT utilisateur courant pour les appels REST (jamais persisté, jamais service_role).
 static SYNC_ACCESS_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
+/// Établissement actif associé au contexte de synchronisation courant.
+static SYNC_CURRENT_SCHOOL_ID: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_sync_school_id(school_id: Option<String>) {
+    let sanitized = school_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "school-main");
+    if let Ok(mut guard) = SYNC_CURRENT_SCHOOL_ID.lock() {
+        *guard = sanitized;
+    }
+}
+
+pub fn current_sync_school_id() -> Option<String> {
+    SYNC_CURRENT_SCHOOL_ID.lock().ok().and_then(|g| g.clone())
+}
+
+pub fn resolve_sync_school_id(db_path: &PathBuf) -> Option<String> {
+    if let Some(sid) = current_sync_school_id() {
+        return Some(sid);
+    }
+    if let Ok(guard) = crate::auth_guard::CURRENT_SESSION.lock() {
+        if let Some(ref s) = *guard {
+            if !s.school_id.is_empty() && s.school_id != "school-main" {
+                return Some(s.school_id.clone());
+            }
+        }
+    }
+    if let Ok(conn) = Connection::open(db_path) {
+        if let Ok(sid) = conn.query_row(
+            "SELECT id FROM schools WHERE id != 'school-main' ORDER BY created_at DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            return Some(sid);
+        }
+    }
+    None
+}
+
 /// Identifiant canonique de la ligne d'état du moteur.
 /// Toutes les lectures/écritures sur `sync_state` ciblent cette ligne, ce qui
 /// rend les compteurs et le statut persistants même quand aucun cycle n'a
@@ -321,7 +360,9 @@ pub(crate) async fn execute_sync_cycle_locked(
     };
 
     update_engine_status(db_path, status, error_msg.as_deref());
-    update_last_sync_timestamp(db_path);
+    if !has_error {
+        update_last_sync_timestamp(db_path);
+    }
 
     println!("[Sync] Cycle terminé. Statut : {}", status);
 }
@@ -749,7 +790,7 @@ pub(crate) async fn process_inbox(
 // ──────────────────────────────────────────────
 
 fn apply_inbox_items(db_path: &PathBuf) -> usize {
-    let db = match Connection::open(db_path) {
+    let mut db = match Connection::open(db_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[Inbox] Impossible d'ouvrir SQLite : {}", e);
@@ -794,11 +835,19 @@ fn apply_inbox_items(db_path: &PathBuf) -> usize {
             break;
         }
 
+        let tx = match db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[Inbox] Impossible d'ouvrir la transaction SQLite : {}", e);
+                return 1;
+            }
+        };
+
         for (inbox_id, entity_type, entity_id, operation, payload_str, inbox_school_id) in items {
             let payload: Value = match serde_json::from_str(&payload_str) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = db.execute(
+                    let _ = tx.execute(
                         "UPDATE sync_inbox SET status = 'FAILED', error_message = ?1 WHERE id = ?2",
                         rusqlite::params![format!("JSON invalide : {}", e), inbox_id],
                     );
@@ -812,27 +861,22 @@ fn apply_inbox_items(db_path: &PathBuf) -> usize {
             // on compare les `updated_at` pour décider qui gagne.
             //   - Distant ≥ Local  → appliquer le distant (remote wins)
             //   - Local > Distant  → garder le local (local wins, APPLIED sans écriture)
-            // Cela élimine les faux conflits qui bloquaient l'inbox.
             let conflict_winner =
-                check_and_resolve_conflict(&db, &entity_type, &entity_id, &payload);
+                check_and_resolve_conflict(&tx, &entity_type, &entity_id, &payload);
 
             match conflict_winner {
                 ConflictResolution::LocalWins => {
-                    // Le local est plus récent — on ignore le distant et on marque APPLIED
-                    // (la donnée locale est déjà correcte dans SQLite)
-                    let _ = db.execute(
-                    "UPDATE sync_inbox SET status = 'APPLIED', applied_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                    rusqlite::params![inbox_id],
-                );
+                    let _ = tx.execute(
+                        "UPDATE sync_inbox SET status = 'APPLIED', applied_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                        rusqlite::params![inbox_id],
+                    );
                     println!(
                         "[Inbox] LOCAL wins pour {}/{} — distant ignoré",
                         entity_type, entity_id
                     );
                     continue;
                 }
-                ConflictResolution::RemoteWins | ConflictResolution::NoConflict => {
-                    // Pas de conflit ou le distant est plus récent → on applique normalement
-                }
+                ConflictResolution::RemoteWins | ConflictResolution::NoConflict => {}
             }
 
             let target_school_id = payload
@@ -843,28 +887,33 @@ fn apply_inbox_items(db_path: &PathBuf) -> usize {
 
             // Appliquer l'upsert/delete dans SQLite
             let result = match operation.as_str() {
-                "INSERT" | "UPDATE" => upsert_entity(&db, &entity_type, &payload),
+                "INSERT" | "UPDATE" => upsert_entity(&tx, &entity_type, &payload),
                 "DELETE" => {
-                    soft_delete_entity(&db, &entity_type, &entity_id, target_school_id.as_deref())
+                    soft_delete_entity(&tx, &entity_type, &entity_id, target_school_id.as_deref())
                 }
                 _ => Ok(()),
             };
 
             match result {
                 Ok(_) => {
-                    let _ = db.execute(
-                    "UPDATE sync_inbox SET status = 'APPLIED', applied_at = CURRENT_TIMESTAMP WHERE id = ?1",
-                    rusqlite::params![inbox_id],
-                );
+                    let _ = tx.execute(
+                        "UPDATE sync_inbox SET status = 'APPLIED', applied_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                        rusqlite::params![inbox_id],
+                    );
                 }
                 Err(e) => {
-                    let _ = db.execute(
+                    let _ = tx.execute(
                         "UPDATE sync_inbox SET status = 'FAILED', error_message = ?1 WHERE id = ?2",
                         rusqlite::params![e, inbox_id],
                     );
                     failed += 1;
                 }
             }
+        }
+
+        if let Err(e) = tx.commit() {
+            eprintln!("[Inbox] Erreur validation du lot de transactions SQLite : {}", e);
+            return 1;
         }
     }
     failed
@@ -2261,8 +2310,26 @@ fn update_last_sync_timestamp(db_path: &PathBuf) {
     }
 }
 
-fn load_inbound_cursor(db_path: &PathBuf) -> Option<String> {
+pub(crate) fn load_inbound_cursor(db_path: &PathBuf) -> Option<String> {
+    let school_id = resolve_sync_school_id(db_path);
+    load_inbound_cursor_for_school(db_path, school_id.as_deref())
+}
+
+pub(crate) fn load_inbound_cursor_for_school(
+    db_path: &PathBuf,
+    school_id: Option<&str>,
+) -> Option<String> {
     let db = Connection::open(db_path).ok()?;
+    if let Some(sid) = school_id {
+        if let Ok(Some(cursor)) = db.query_row(
+            "SELECT inbound_cursor FROM sync_state WHERE school_id = ?1",
+            rusqlite::params![sid],
+            |row| row.get::<_, Option<String>>(0),
+        ) {
+            return Some(cursor);
+        }
+    }
+
     db.query_row(
         "SELECT inbound_cursor FROM sync_state WHERE id = ?1",
         rusqlite::params![SYNC_STATE_ID],
@@ -2272,15 +2339,66 @@ fn load_inbound_cursor(db_path: &PathBuf) -> Option<String> {
     .flatten()
 }
 
-fn save_inbound_cursor(db_path: &PathBuf, cursor: &str) {
+pub(crate) fn save_inbound_cursor(db_path: &PathBuf, cursor: &str) {
+    let school_id = resolve_sync_school_id(db_path);
+    save_inbound_cursor_for_school(db_path, school_id.as_deref(), cursor);
+}
+
+pub(crate) fn save_inbound_cursor_for_school(
+    db_path: &PathBuf,
+    school_id: Option<&str>,
+    cursor: &str,
+) {
     if let Ok(db) = Connection::open(db_path) {
+        if let Some(sid) = school_id {
+            let state_id = format!("sync-{}", sid);
+            let _ = db.execute(
+                "INSERT INTO sync_state (id, school_id, device_id, inbound_cursor, last_inbound_at, updated_at, engine_status)
+                 VALUES (?1, ?2, 'local-device', ?3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'IDLE')
+                 ON CONFLICT(id) DO UPDATE SET inbound_cursor = excluded.inbound_cursor,
+                                               last_inbound_at = CURRENT_TIMESTAMP,
+                                               updated_at = CURRENT_TIMESTAMP",
+                rusqlite::params![state_id, sid, cursor],
+            );
+            let _ = db.execute(
+                "UPDATE sync_state SET inbound_cursor = ?1, last_inbound_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                 WHERE school_id = ?2",
+                rusqlite::params![cursor, sid],
+            );
+        } else {
+            let _ = db.execute(
+                "UPDATE sync_state SET inbound_cursor = ?1, last_inbound_at = CURRENT_TIMESTAMP,
+                        updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?2",
+                rusqlite::params![cursor, SYNC_STATE_ID],
+            );
+        }
+    }
+}
+
+pub fn reset_inbound_cursor(db_path: &PathBuf, school_id: Option<&str>) -> Result<(), String> {
+    let db = Connection::open(db_path).map_err(|e| e.to_string())?;
+    if let Some(sid) = school_id {
         let _ = db.execute(
-            "UPDATE sync_state SET inbound_cursor = ?1, last_inbound_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-             WHERE id = ?2",
-            rusqlite::params![cursor, SYNC_STATE_ID],
+            "UPDATE sync_state SET inbound_cursor = NULL, last_inbound_at = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE school_id = ?1",
+            rusqlite::params![sid],
+        );
+        let state_id = format!("sync-{}", sid);
+        let _ = db.execute(
+            "UPDATE sync_state SET inbound_cursor = NULL, last_inbound_at = NULL, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?1",
+            rusqlite::params![state_id],
+        );
+    } else {
+        let _ = db.execute(
+            "UPDATE sync_state SET inbound_cursor = NULL, last_inbound_at = NULL, updated_at = CURRENT_TIMESTAMP",
+            [],
         );
     }
+    println!("[Sync] Curseur entrant réinitialisé pour resynchronisation complète.");
+    Ok(())
 }
 
 /// Remet à zéro le compteur de tentatives des mutations définitivement
@@ -2463,10 +2581,39 @@ fn inbound_cursor() -> String {
     format_iso(secs - CURSOR_LAG_SECONDS)
 }
 
-/// Résume les mutations restées en échec après un cycle, avec la cause la plus
-/// parlante. Alimente `last_error` pour que l'interface remonte enfin le problème.
+/// Résume les mutations restées en échec ou en attente après un cycle, avec la cause la plus
+/// parlante. Alimente `last_error` pour que l'interface remonte fidèlement l'état réel.
 fn residual_failure_summary(db_path: &PathBuf) -> Option<String> {
     let db = Connection::open(db_path).ok()?;
+
+    let inbox_pending: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sync_inbox WHERE status = 'PENDING'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if inbox_pending > 0 {
+        return Some(format!(
+            "{} changement(s) reçu(s) en attente d'application dans la base locale.",
+            inbox_pending
+        ));
+    }
+
+    let inbox_failed: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sync_inbox WHERE status = 'FAILED'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if inbox_failed > 0 {
+        return Some(format!(
+            "{} changement(s) reçus n'ont pas pu être appliqués dans la base locale.",
+            inbox_failed
+        ));
+    }
+
     let failed: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM pending_mutations WHERE status = 'FAILED'",

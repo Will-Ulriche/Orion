@@ -17,7 +17,7 @@ pub struct SessionUser {
     pub is_super_admin: bool,
 }
 
-static CURRENT_SESSION: Mutex<Option<SessionUser>> = Mutex::new(None);
+pub(crate) static CURRENT_SESSION: Mutex<Option<SessionUser>> = Mutex::new(None);
 
 /// Serialise les tests qui manipulent la session globale en memoire.
 #[cfg(test)]

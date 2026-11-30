@@ -37,6 +37,14 @@ interface AuthContextType {
   markLicenseActivated: (result: unknown) => boolean;
   /** Révoque l'activation effective (licence absente/expirée/suspendue/révoquée). */
   clearLicenseActivated: () => void;
+  /** Distingue explicitement une session locale SQLite d'une session Supabase en ligne. */
+  isLocalSession: boolean;
+  isOnlineSession: boolean;
+  /** État du moteur de synchronisation en arrière-plan. */
+  isSyncing: boolean;
+  initialSyncDone: boolean;
+  syncStatus: { pending: number; inboxPending: number; lastError: string | null } | null;
+  triggerSync: () => Promise<void>;
   signOut: () => Promise<void>;
   setOfflineSession: (userId: string, email: string, sessionToken: string, schoolId: string) => void;
 }
@@ -216,6 +224,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [licenseActivated, setLicenseActivated] = useState(
     () => readLicenseFlowState(localStorage).licenseActivated
   );
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [initialSyncDone, setInitialSyncDone] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<{
+    pending: number;
+    inboxPending: number;
+    lastError: string | null;
+  } | null>(null);
 
   const markOnlineConfigured = () => {
     localStorage.setItem(LS_ONLINE_CONFIGURED, '1');
@@ -306,9 +321,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   /**
    * Assure la mise à jour du JWT utilisateur dans le moteur Rust
-   * et déclenche la synchronisation en arrière-plan (sans bloquer l'UI).
+   * et déclenche la synchronisation en arrière-plan avec suivi réactif de l'état.
    */
   const triggerInitialOrReconnectedSync = async (token?: string | null) => {
+    setIsSyncing(true);
     try {
       if (token && token !== 'offline') {
         try {
@@ -317,11 +333,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           console.debug('[Sync] set_sync_access_token reporté:', tokErr);
         }
       }
-      await invoke('trigger_sync');
-      console.log('[Sync] Synchronisation déclenchée avec succès.');
+      const res: any = await invoke('trigger_sync');
+      console.log('[Sync] Synchronisation terminée:', res);
+      if (res) {
+        setSyncStatus({
+          pending: res.pending_count ?? 0,
+          inboxPending: res.inbox_pending ?? 0,
+          lastError: res.last_error ?? null,
+        });
+      }
+      setInitialSyncDone(true);
     } catch (err) {
       console.debug('[Sync] Déclenchement de synchronisation non immédiat (en attente ou hors ligne):', err);
+      setInitialSyncDone(true);
+    } finally {
+      setIsSyncing(false);
     }
+  };
+
+  const triggerSync = async () => {
+    await triggerInitialOrReconnectedSync(session?.access_token);
   };
 
   const syncUserToLocalDb = async (userSession: Session | null) => {
@@ -748,6 +779,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     );
   }
 
+  const isOnlineSession = !!session?.access_token && session.access_token !== 'offline';
+  const isLocalSession = !isOnlineSession;
+
   return (
     <AuthContext.Provider value={{
       session, user, loading, roles, rolesLoaded, authError,
@@ -758,6 +792,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       enterSchoolMode,
       exitSchoolMode,
       onlineConfigured, licenseActivated, markLicenseActivated, clearLicenseActivated,
+      isLocalSession,
+      isOnlineSession,
+      isSyncing,
+      initialSyncDone,
+      syncStatus,
+      triggerSync,
       signOut, setOfflineSession,
     }}>
       {children}

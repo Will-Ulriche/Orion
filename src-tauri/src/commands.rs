@@ -1404,6 +1404,7 @@ pub fn establish_online_session_conn(
 
     // Établir la session locale en mémoire Rust
     crate::sync::set_sync_access_token(Some(token.to_string()));
+    crate::sync::set_sync_school_id(Some(effective_school_id.clone()));
     let session = crate::auth_guard::establish_local_session(conn, user_id, &effective_school_id)?;
 
     // Émettre un jeton de session locale opaque pour la reprise hors-ligne
@@ -1707,6 +1708,11 @@ pub fn enqueue_full_resync(school_id: String, state: State<'_, DbState>) -> Resu
         }
     }
 
+    if let Some(path_str) = conn.path() {
+        let db_path = std::path::PathBuf::from(path_str);
+        let _ = crate::sync::reset_inbound_cursor(&db_path, Some(&school_id));
+    }
+
     Ok(enqueued)
 }
 
@@ -1764,13 +1770,20 @@ pub async fn set_sync_access_token(
     token: Option<String>,
     state: State<'_, DbState>,
 ) -> Result<(), String> {
-    let user_id = {
+    let (user_id, school_id) = {
         let conn = state.0.lock().map_err(|_| "Base verrouillée".to_string())?;
-        crate::auth_guard::require_authenticated(&conn)?.user_id
+        let user = crate::auth_guard::require_authenticated(&conn)?;
+        (user.user_id, user.school_id)
     };
     match token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => accept_sync_token_for_session(&user_id, t).await?,
-        None => crate::sync::set_sync_access_token(None),
+        Some(t) => {
+            accept_sync_token_for_session(&user_id, t).await?;
+            crate::sync::set_sync_school_id(Some(school_id));
+        }
+        None => {
+            crate::sync::set_sync_access_token(None);
+            crate::sync::set_sync_school_id(None);
+        }
     }
     Ok(())
 }

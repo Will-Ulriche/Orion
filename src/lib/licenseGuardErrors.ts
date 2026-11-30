@@ -75,18 +75,17 @@ export function classifyLicenseGuardError(
 
   let category: LicenseGuardErrorCategory;
 
+  // 1. Session et authentification : prioritaires pour ne JAMAIS transformer une erreur d'authentification en erreur de configuration
   if (
-    /misconfigured|server misconfigured|not configured|non configuré|(?:missing|required|absent|invalid).*(supabase|key|secret|url|anon|service_role|private)|invalid api key|client supabase non initialisé|module natif orion non initialisé|orion_license_private_key_pem/.test(text)
-  ) {
-    category = 'configuration';
-  } else if (
     /jwt expired|expired jwt|token expired|session has expired|jwt.*expir/.test(text) ||
     code === 'JWT_EXPIRED'
   ) {
     category = 'jwt_expired';
-  } else if (status === 400 || /^400$/.test(code) || /\bbad request\b/.test(text)) {
-    category = 'bad_request';
-  } else if (status === 401 || /^401$/.test(code) || /\bunauthorized\b|invalid jwt|missing bearer/.test(text)) {
+  } else if (
+    status === 401 ||
+    /^401$/.test(code) ||
+    /\bunauthorized\b|invalid jwt|missing bearer|invalid signature|unauthorized client/.test(text)
+  ) {
     category = 'unauthorized';
   } else if (
     status === 403 ||
@@ -95,6 +94,12 @@ export function classifyLicenseGuardError(
     /row[- ]level security|\brls\b|permission denied|insufficient privilege|forbidden/.test(text)
   ) {
     category = 'forbidden';
+  } else if (status === 400 || /^400$/.test(code) || /\bbad request\b|json invalide|corps de requête/.test(text)) {
+    category = 'bad_request';
+  } else if (
+    /server misconfigured|misconfigured|client supabase non initialisé|module natif orion non initialisé|orion_license_private_key_pem absent|supabase credentials missing|service_role_key manquante|clé publique rsa orion non configurée/.test(text)
+  ) {
+    category = 'configuration';
   } else if (
     context === 'edge' &&
     (status === 404 ||

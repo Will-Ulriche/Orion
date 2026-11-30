@@ -94,6 +94,7 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
   const {
     roles, rolesLoaded, authError, user, schoolId, signOut,
     markLicenseActivated, clearLicenseActivated,
+    isLocalSession,
   } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
@@ -126,6 +127,27 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
     if (!targetId || targetId === 'school-1') {
       const metaSchoolId = (user?.user_metadata as any)?.school_id;
       if (metaSchoolId) targetId = metaSchoolId;
+    }
+
+    // ── DISTINCTION EXPLICITE : Session locale SQLite vs Session Supabase authentifiée ──
+    if (isLocalSession) {
+      console.log('[LicenseGuard] Session locale SQLite active : contrôle du jeton local sans appel Supabase.');
+      try {
+        const offlineLicense = await verifyOfflineLicenseToken(targetId);
+        if (offlineLicense) {
+          setLicenseInfo(offlineLicense);
+          setCheckStatus('valid');
+          return;
+        }
+        setLicenseInfo(null);
+        setCheckStatus('missing');
+        return;
+      } catch (localErr: any) {
+        console.error('[LicenseGuard] Erreur contrôle jeton local:', localErr);
+        setVerificationError(localErr?.message || 'Erreur lors du contrôle de la licence locale.');
+        setCheckStatus('verification_error');
+        return;
+      }
     }
 
     try {
@@ -183,10 +205,19 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
             body: payload,
           });
           if (tokenErr) {
+            // Extraire le message JSON du body de l'erreur Edge Function (ex: "Server misconfigured: ...")
+            if (tokenErr.context && typeof tokenErr.context === 'object') {
+              try {
+                if (typeof (tokenErr.context as any).json === 'function') {
+                  const body = await (tokenErr.context as any).json();
+                  if (body?.error) (tokenErr as any).message = body.error;
+                }
+              } catch (_) {}
+            }
             const classified = classifyLicenseGuardError(tokenErr, 'edge');
             tokenFailureAllowedOffline = classified.offlineAllowed;
             tokenFailureMessage = classified.message;
-            console.warn('[LicenseGuard] Émission du jeton refusée:', classified.category);
+            console.warn('[LicenseGuard] Émission du jeton refusée:', classified.category, tokenErr.message);
           } else if (tokenRes?.token) {
             const verifyRes = await invoke<{
               valid: boolean;
@@ -301,7 +332,7 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
       }
       setCheckStatus('missing');
     }
-  }, [user, schoolId, isSuperAdmin, authError]);
+  }, [user, schoolId, isSuperAdmin, authError, isLocalSession]);
 
   useEffect(() => {
     // Le SUPER_ADMIN contourne intégralement

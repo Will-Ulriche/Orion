@@ -114,10 +114,11 @@ export async function runLicenseGuardCheck(
   params: {
     userId: string;
     targetSchoolId: string;
+    isLocalSession?: boolean;
   },
   deps: LicenseCheckDeps
 ): Promise<LicenseCheckOutcome> {
-  const { userId, targetSchoolId: initialSchoolId } = params;
+  const { userId, targetSchoolId: initialSchoolId, isLocalSession } = params;
   const { invokeFn, supabaseClient, storage } = deps;
   const now = deps.now ?? new Date();
   let targetId = initialSchoolId;
@@ -156,6 +157,19 @@ export async function runLicenseGuardCheck(
       return null;
     }
   });
+
+  // Session locale SQLite : vérification exclusive du jeton de licence local sans appel réseau
+  if (isLocalSession) {
+    const offlineLicense = await verifyOffline(targetId);
+    if (offlineLicense) {
+      return {
+        status: 'valid',
+        licenseInfo: offlineLicense,
+        errorMessage: null,
+      };
+    }
+    return { status: 'missing', licenseInfo: null, errorMessage: null };
+  }
 
   try {
     try {
