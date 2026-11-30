@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { KeyRound, RefreshCw, ShieldOff, Clock, Ban, AlertTriangle, Key, CheckCircle, LogIn } from 'lucide-react';
+import { RefreshCw, ShieldOff, Clock, Ban, AlertTriangle, Key, CheckCircle, LogIn } from 'lucide-react';
 import { useAuth, shouldBypassLicenseGate, AuthErrorScreen } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabaseClient';
 import { invoke } from '@tauri-apps/api/core';
@@ -566,14 +566,6 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
               <LogIn size={14} />
               Se connecter avec un autre compte
             </button>
-          </div>
-
-          {/* Pied — logo Orion */}
-          <div className="border-t border-slate-100 px-6 py-3 flex items-center justify-center gap-2 bg-slate-50/50">
-            <div className="w-5 h-5 rounded-md bg-indigo-600 flex items-center justify-center">
-              <KeyRound size={11} className="text-white" />
-            </div>
-            <span className="text-[11px] font-semibold text-slate-400 tracking-wide">ORION School Management</span>
           </div>
         </div>
 
