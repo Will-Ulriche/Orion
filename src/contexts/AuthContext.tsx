@@ -343,9 +343,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
       }
       setInitialSyncDone(true);
+      window.dispatchEvent(new Event('orion:sync-completed'));
     } catch (err) {
       console.debug('[Sync] Déclenchement de synchronisation non immédiat (en attente ou hors ligne):', err);
       setInitialSyncDone(true);
+      window.dispatchEvent(new Event('orion:sync-completed'));
     } finally {
       setIsSyncing(false);
     }

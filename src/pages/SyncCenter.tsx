@@ -170,9 +170,11 @@ export default function SyncCenter() {
       } else {
         setNotice(successMessage ?? 'Synchronisation terminée.');
       }
+      window.dispatchEvent(new Event('orion:sync-completed'));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
+      window.dispatchEvent(new Event('orion:sync-completed'));
     } finally {
       setSyncing(false);
       await Promise.all([loadStatus(), loadMutations()]);

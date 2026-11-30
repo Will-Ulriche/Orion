@@ -1197,7 +1197,9 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                      name       = excluded.name,
                      start_date = excluded.start_date,
                      end_date   = excluded.end_date,
-                     status     = excluded.status",
+                     status     = excluded.status,
+                     is_current = excluded.is_current,
+                     closed_at  = excluded.closed_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
