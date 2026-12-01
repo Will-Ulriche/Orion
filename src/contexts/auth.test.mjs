@@ -302,3 +302,21 @@ test('Auth System - les rôles locaux ne s’agrègent pas entre établissements
   const roleIndex = syncSource[0].indexOf('resolveUserRolesOnline(supabase');
   assert.ok(profileIndex > 0 && roleIndex > profileIndex, 'Le school_id du profil doit être résolu avant les rôles');
 });
+
+test('Auth System - SUPER_ADMIN global sans établissement (school_id null)', async () => {
+  const mockSupabase = {
+    from: () => ({
+      select: () => ({
+        eq: () => Promise.resolve({
+          data: [{ school_id: null, roles: { name: 'SUPER_ADMIN' } }],
+          error: null,
+        }),
+      }),
+    }),
+  };
+
+  const globalAdmin = await resolveUserRolesOnline(mockSupabase, 'user-global-sa', '');
+  assert.deepEqual(globalAdmin.roles, ['SUPER_ADMIN']);
+  assert.equal(globalAdmin.error, null);
+  assert.doesNotMatch(tsxSource, /schoolId\s*=\s*schoolId\s*\|\|\s*['"]school-main['"]/);
+});

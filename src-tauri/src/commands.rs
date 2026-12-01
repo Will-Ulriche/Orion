@@ -1034,29 +1034,55 @@ pub fn set_local_user_role_conn(
             )
         })?;
 
-    // École : réutilise si déjà connue, sinon crée un libellé par défaut
-    conn.execute(
-        "INSERT INTO schools (id, name) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
-        rusqlite::params![school_id, "École"],
-    )
-    .map_err(|e| format!("Erreur sync école: {}", e))?;
+    // École & association user_roles : SUPER_ADMIN reste toujours global (school_id IS NULL)
+    if is_target_super_admin {
+        let link_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM user_roles WHERE user_id = ?1 AND role_id = ?2 AND school_id IS NULL",
+                rusqlite::params![user_id, role_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
 
-    // Association user_roles : évite les doublons
-    let link_exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM user_roles WHERE user_id = ?1 AND school_id = ?2 AND role_id = ?3",
-            rusqlite::params![user_id, school_id, role_id],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+        if link_exists == 0 {
+            let link_id = format!("ur-{}-global-{}", user_id, role_id);
+            conn.execute(
+                "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, NULL, ?3)
+                 ON CONFLICT DO NOTHING",
+                rusqlite::params![link_id, user_id, role_id],
+            )
+            .map_err(|e| format!("Erreur attribution rôle: {}", e))?;
+        }
+    } else {
+        let target_school_id = school_id.trim();
+        if target_school_id.is_empty() || target_school_id == "school-main" {
+            return Err("Identifiant d'établissement obligatoire pour ce rôle.".to_string());
+        }
 
-    if link_exists == 0 {
-        let link_id = format!("ur-{}-{}-{}", user_id, school_id, role_id);
+        // École : réutilise si déjà connue, sinon crée un libellé par défaut
         conn.execute(
-            "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![link_id, user_id, school_id, role_id],
+            "INSERT INTO schools (id, name) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![target_school_id, "École"],
         )
-        .map_err(|e| format!("Erreur attribution rôle: {}", e))?;
+        .map_err(|e| format!("Erreur sync école: {}", e))?;
+
+        // Association user_roles : évite les doublons
+        let link_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM user_roles WHERE user_id = ?1 AND school_id = ?2 AND role_id = ?3",
+                rusqlite::params![user_id, target_school_id, role_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        if link_exists == 0 {
+            let link_id = format!("ur-{}-{}-{}", user_id, target_school_id, role_id);
+            conn.execute(
+                "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![link_id, user_id, target_school_id, role_id],
+            )
+            .map_err(|e| format!("Erreur attribution rôle: {}", e))?;
+        }
     }
 
     Ok(())
@@ -1069,7 +1095,7 @@ pub fn set_local_user_role_conn(
 pub fn bootstrap_initial_super_admin_conn(
     conn: &mut rusqlite::Connection,
     user_id: &str,
-    school_id: &str,
+    _school_id: &str,
 ) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1115,23 +1141,16 @@ pub fn bootstrap_initial_super_admin_conn(
         )
         .map_err(|_| "Rôle SUPER_ADMIN introuvable dans le référentiel des rôles.".to_string())?;
 
-    // 4. Initialisation de l'établissement si nécessaire
+    // 4. Attribution globale du rôle SUPER_ADMIN sans établissement fictif (school_id = NULL)
+    let link_id = format!("ur-{}-global-{}", user_id, role_id);
     tx.execute(
-        "INSERT INTO schools (id, name) VALUES (?1, 'École') ON CONFLICT(id) DO NOTHING",
-        rusqlite::params![school_id],
-    )
-    .map_err(|e| format!("Erreur initialisation école: {}", e))?;
-
-    // 5. Attribution du rôle SUPER_ADMIN
-    let link_id = format!("ur-{}-{}-{}", user_id, school_id, role_id);
-    tx.execute(
-        "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(id) DO NOTHING",
-        rusqlite::params![link_id, user_id, school_id, role_id],
+        "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, NULL, ?3)
+         ON CONFLICT DO NOTHING",
+        rusqlite::params![link_id, user_id, role_id],
     )
     .map_err(|e| format!("Erreur attribution amorçage SUPER_ADMIN: {}", e))?;
 
-    // 6. Validation atomique de la transaction
+    // 5. Validation atomique de la transaction
     tx.commit()
         .map_err(|e| format!("Erreur validation transaction amorçage: {}", e))?;
 
@@ -1182,9 +1201,11 @@ pub async fn bootstrap_initial_super_admin(
     state: State<'_, DbState>,
 ) -> Result<(), String> {
     let effective_school_id = school_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "school-main".to_string());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "school-main")
+        .unwrap_or("")
+        .to_string();
 
     // 1. Validation de l'identité et des privilèges auprès du cloud (sans secret maître)
     let auth_user = crate::auth_guard::verify_cloud_super_admin_credentials(&token).await?;
@@ -1210,6 +1231,9 @@ pub async fn bootstrap_initial_super_admin(
 
     // 3. Établir la session locale et stocker le jeton de synchronisation
     crate::sync::set_sync_access_token(Some(token));
+    crate::sync::set_sync_school_id(
+        (!effective_school_id.is_empty()).then(|| effective_school_id.clone()),
+    );
     let _ = crate::auth_guard::establish_local_session(&conn, &auth_user.id, &effective_school_id);
 
     Ok(())
@@ -1222,10 +1246,10 @@ pub async fn bootstrap_initial_super_admin(
 /// 2. Validation d'authenticité et extraction de l'identité via Supabase Auth (GET /auth/v1/user) avec clé publique.
 /// 3. Extraction des rôles et des établissements rattachés via PostgREST (GET /rest/v1/user_roles) sous RLS (sec007_user_roles_select_self).
 /// 4. Déduction et contrôle de l'école effective :
-///    - SUPER_ADMIN : autorité globale sur tout établissement (school-main par défaut).
+///    - SUPER_ADMIN : autorité globale sans établissement imposé (chaîne vide en mode global, ou établissement explicitement sélectionné).
 ///    - Autres rôles (DIRECTION, etc.) : restriction stricte aux établissements autorisés dans user_roles.
-/// 5. Transaction SQLite immédiate (users, schools, user_roles).
-/// 6. Enregistrement de CURRENT_SESSION et émission d'un jeton local de session opaque pour la persistance hors-ligne.
+/// 5. Transaction SQLite immédiate (users, schools si pertinent, user_roles).
+/// 6. Enregistrement de CURRENT_SESSION et émission d'un jeton local de session opaque pour la persistance hors-ligne (lorsqu'un établissement est sélectionné).
 #[tauri::command]
 pub async fn establish_online_session(
     token: String,
@@ -1323,8 +1347,8 @@ pub fn establish_online_session_conn(
     let effective_school_id = if is_super_admin {
         requested_school_id
             .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("school-main")
+            .filter(|s| !s.is_empty() && *s != "school-main")
+            .unwrap_or("")
             .to_string()
     } else {
         if authorized_schools.is_empty() {
@@ -1382,11 +1406,13 @@ pub fn establish_online_session_conn(
     )
     .map_err(|e| format!("Erreur synchronisation utilisateur : {}", e))?;
 
-    tx.execute(
-        "INSERT INTO schools (id, name) VALUES (?1, 'École') ON CONFLICT(id) DO NOTHING",
-        rusqlite::params![effective_school_id],
-    )
-    .map_err(|e| format!("Erreur synchronisation école : {}", e))?;
+    if !effective_school_id.is_empty() {
+        tx.execute(
+            "INSERT INTO schools (id, name) VALUES (?1, 'École') ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![effective_school_id],
+        )
+        .map_err(|e| format!("Erreur synchronisation école : {}", e))?;
+    }
 
     // SEC-VERIFY3-03 : Purger les rôles locaux obsolètes avant réinsertion depuis cloud_roles.
     // Garantit qu'aucun rôle révoqué côté Supabase ne persiste dans SQLite après reconnexion.
@@ -1397,28 +1423,45 @@ pub fn establish_online_session_conn(
     .map_err(|e| format!("Erreur purge des anciens rôles locaux : {}", e))?;
 
     for crole in cloud_roles {
-        let target_school = crole.school_id.as_deref().unwrap_or(&effective_school_id);
-        let _ = tx.execute(
-            "INSERT INTO schools (id, name) VALUES (?1, 'École') ON CONFLICT(id) DO NOTHING",
-            rusqlite::params![target_school],
-        );
-
+        let role_trimmed = crole.role_name.trim();
+        let is_role_sa = role_trimmed.eq_ignore_ascii_case("SUPER_ADMIN");
         let role_id: Option<String> = tx
             .query_row(
                 "SELECT id FROM roles WHERE UPPER(name) = UPPER(?1)",
-                rusqlite::params![crole.role_name.trim()],
+                rusqlite::params![role_trimmed],
                 |row| row.get(0),
             )
             .optional()
             .unwrap_or(None);
 
         if let Some(rid) = role_id {
-            let link_id = format!("ur-{}-{}-{}", user_id, target_school, rid);
-            let _ = tx.execute(
-                "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO NOTHING",
-                rusqlite::params![link_id, user_id, target_school, rid],
-            );
+            if is_role_sa {
+                let link_id = format!("ur-{}-global-{}", user_id, rid);
+                let _ = tx.execute(
+                    "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, NULL, ?3)
+                     ON CONFLICT DO NOTHING",
+                    rusqlite::params![link_id, user_id, rid],
+                );
+            } else if let Some(target_school) = crole
+                .school_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "school-main")
+                .or_else(|| {
+                    (!effective_school_id.is_empty()).then_some(effective_school_id.as_str())
+                })
+            {
+                let _ = tx.execute(
+                    "INSERT INTO schools (id, name) VALUES (?1, 'École') ON CONFLICT(id) DO NOTHING",
+                    rusqlite::params![target_school],
+                );
+                let link_id = format!("ur-{}-{}-{}", user_id, target_school, rid);
+                let _ = tx.execute(
+                    "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT DO NOTHING",
+                    rusqlite::params![link_id, user_id, target_school, rid],
+                );
+            }
         }
     }
 
@@ -1427,19 +1470,27 @@ pub fn establish_online_session_conn(
 
     // Établir la session locale en mémoire Rust
     crate::sync::set_sync_access_token(Some(token.to_string()));
-    crate::sync::set_sync_school_id(Some(effective_school_id.clone()));
+    crate::sync::set_sync_school_id(
+        (!effective_school_id.is_empty()).then(|| effective_school_id.clone()),
+    );
     let session = crate::auth_guard::establish_local_session(conn, user_id, &effective_school_id)?;
 
-    // Émettre un jeton de session locale opaque pour la reprise hors-ligne
-    let issued = crate::auth_guard::issue_local_session_token(conn, user_id, &effective_school_id)?;
+    // Émettre un jeton de session locale opaque pour la reprise hors-ligne lorsqu'une école réelle est sélectionnée
+    let (session_token, session_expires_at) = if !effective_school_id.is_empty() {
+        let issued = crate::auth_guard::issue_local_session_token(conn, user_id, &effective_school_id)?;
+        (issued.token, issued.expires_at)
+    } else {
+        (String::new(), 0)
+    };
 
     let (first_name, last_name, role_name): (Option<String>, Option<String>, Option<String>) = conn.query_row(
         "SELECT p.first_name, p.last_name, r.name
          FROM users u
-         LEFT JOIN profiles p ON p.user_id = u.id AND (p.school_id = ?2 OR p.school_id IS NULL)
+         LEFT JOIN profiles p ON p.user_id = u.id AND (p.school_id = ?2 OR p.school_id IS NULL) AND p.deleted_at IS NULL
          LEFT JOIN user_roles ur ON ur.user_id = u.id AND (ur.school_id = ?2 OR ur.school_id IS NULL)
          LEFT JOIN roles r ON r.id = ur.role_id
          WHERE u.id = ?1
+         ORDER BY (p.school_id = ?2) DESC
          LIMIT 1",
         rusqlite::params![user_id, effective_school_id],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -1457,8 +1508,8 @@ pub fn establish_online_session_conn(
             role_name
         },
         school_id: effective_school_id,
-        session_token: issued.token,
-        session_expires_at: issued.expires_at,
+        session_token,
+        session_expires_at,
     })
 }
 
@@ -2738,39 +2789,61 @@ fn sync_local_user_conn(
         .email
         .clone()
         .unwrap_or_else(|| format!("{}@orion.app", session.user_id));
-    let effective_school_id = session.school_id.clone();
+    let effective_school_id = if session.is_super_admin {
+        let trimmed = session.school_id.trim();
+        if trimmed == "school-main" {
+            String::new()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        session.school_id.clone()
+    };
     let effective_user_id = session.user_id.clone();
+
+    let has_school_role = !session.is_super_admin
+        || session
+            .roles
+            .iter()
+            .any(|r| !r.eq_ignore_ascii_case("SUPER_ADMIN"));
+    let profile_school_id: Option<&str> = if has_school_role && !effective_school_id.is_empty() {
+        Some(effective_school_id.as_str())
+    } else {
+        None
+    };
 
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("Impossible de démarrer la transaction SQLite : {}", e))?;
 
-    tx.execute(
-        "INSERT INTO schools (id, name, short_name, address, city, country, phone_primary, phone_secondary, email, website, currency, timezone, logo_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-         ON CONFLICT(id) DO UPDATE SET
-            name = CASE
-                     WHEN TRIM(COALESCE(excluded.name, '')) <> ''
-                          AND excluded.name NOT IN ('École', 'Établissement', 'Établissement Principal')
-                     THEN excluded.name
-                     ELSE schools.name END,
-            short_name      = COALESCE(NULLIF(TRIM(COALESCE(excluded.short_name, '')), ''), schools.short_name),
-            address         = COALESCE(NULLIF(TRIM(COALESCE(excluded.address, '')), ''), schools.address),
-            city            = COALESCE(NULLIF(TRIM(COALESCE(excluded.city, '')), ''), schools.city),
-            country         = COALESCE(NULLIF(TRIM(COALESCE(excluded.country, '')), ''), schools.country),
-            phone_primary   = COALESCE(NULLIF(TRIM(COALESCE(excluded.phone_primary, '')), ''), schools.phone_primary),
-            phone_secondary = COALESCE(NULLIF(TRIM(COALESCE(excluded.phone_secondary, '')), ''), schools.phone_secondary),
-            email           = COALESCE(NULLIF(TRIM(COALESCE(excluded.email, '')), ''), schools.email),
-            website         = COALESCE(NULLIF(TRIM(COALESCE(excluded.website, '')), ''), schools.website),
-            currency        = COALESCE(NULLIF(TRIM(COALESCE(excluded.currency, '')), ''), schools.currency),
-            timezone        = COALESCE(NULLIF(TRIM(COALESCE(excluded.timezone, '')), ''), schools.timezone),
-            logo_url        = COALESCE(NULLIF(TRIM(COALESCE(excluded.logo_url, '')), ''), schools.logo_url)",
-        rusqlite::params![
-            effective_school_id, input.school_name, input.short_name, input.address, input.city,
-            input.country, input.phone_primary, input.phone_secondary, input.school_email,
-            input.website, input.currency, input.timezone, input.logo_url
-        ],
-    ).map_err(|e| format!("Erreur sync école: {}", e))?;
+    if !effective_school_id.is_empty() {
+        tx.execute(
+            "INSERT INTO schools (id, name, short_name, address, city, country, phone_primary, phone_secondary, email, website, currency, timezone, logo_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                name = CASE
+                         WHEN TRIM(COALESCE(excluded.name, '')) <> ''
+                              AND excluded.name NOT IN ('École', 'Établissement', 'Établissement Principal')
+                         THEN excluded.name
+                         ELSE schools.name END,
+                short_name      = COALESCE(NULLIF(TRIM(COALESCE(excluded.short_name, '')), ''), schools.short_name),
+                address         = COALESCE(NULLIF(TRIM(COALESCE(excluded.address, '')), ''), schools.address),
+                city            = COALESCE(NULLIF(TRIM(COALESCE(excluded.city, '')), ''), schools.city),
+                country         = COALESCE(NULLIF(TRIM(COALESCE(excluded.country, '')), ''), schools.country),
+                phone_primary   = COALESCE(NULLIF(TRIM(COALESCE(excluded.phone_primary, '')), ''), schools.phone_primary),
+                phone_secondary = COALESCE(NULLIF(TRIM(COALESCE(excluded.phone_secondary, '')), ''), schools.phone_secondary),
+                email           = COALESCE(NULLIF(TRIM(COALESCE(excluded.email, '')), ''), schools.email),
+                website         = COALESCE(NULLIF(TRIM(COALESCE(excluded.website, '')), ''), schools.website),
+                currency        = COALESCE(NULLIF(TRIM(COALESCE(excluded.currency, '')), ''), schools.currency),
+                timezone        = COALESCE(NULLIF(TRIM(COALESCE(excluded.timezone, '')), ''), schools.timezone),
+                logo_url        = COALESCE(NULLIF(TRIM(COALESCE(excluded.logo_url, '')), ''), schools.logo_url)",
+            rusqlite::params![
+                effective_school_id, input.school_name, input.short_name, input.address, input.city,
+                input.country, input.phone_primary, input.phone_secondary, input.school_email,
+                input.website, input.currency, input.timezone, input.logo_url
+            ],
+        ).map_err(|e| format!("Erreur sync école: {}", e))?;
+    }
 
     let _ = tx.execute(
         "UPDATE users SET email = email || '.relinked.' || substr(id, 1, 8), username = NULL
@@ -2794,9 +2867,9 @@ fn sync_local_user_conn(
         .query_row(
             "SELECT id FROM profiles
           WHERE user_id = ?1
-          ORDER BY (school_id = ?2) DESC, (deleted_at IS NULL) DESC
+          ORDER BY (school_id IS ?2) DESC, (deleted_at IS NULL) DESC
           LIMIT 1",
-            rusqlite::params![effective_user_id, effective_school_id],
+            rusqlite::params![effective_user_id, profile_school_id],
             |row| row.get(0),
         )
         .optional()
@@ -2808,29 +2881,33 @@ fn sync_local_user_conn(
         .any(|role| role.eq_ignore_ascii_case("DIRECTION"));
 
     let requested_staff_id = clean_sync_optional(input.staff_id);
-    let requested_staff_valid = match requested_staff_id {
-        Some(staff_id) => {
-            tx.query_row(
-                "SELECT COUNT(*) FROM staff WHERE id = ?1 AND school_id = ?2",
-                rusqlite::params![staff_id, effective_school_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-                > 0
+    let requested_staff_valid = if let Some(school_for_staff) = profile_school_id {
+        match requested_staff_id {
+            Some(staff_id) => {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM staff WHERE id = ?1 AND school_id = ?2",
+                    rusqlite::params![staff_id, school_for_staff],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                    > 0
+            }
+            None => false,
         }
-        None => false,
+    } else {
+        false
     };
 
     let resolved_staff_id = if requested_staff_valid {
         requested_staff_id.map(str::to_string)
-    } else {
+    } else if let Some(school_for_staff) = profile_school_id {
         let by_email: Option<String> = tx
             .query_row(
                 "SELECT id FROM staff
               WHERE school_id = ?1 AND email IS NOT NULL
                 AND lower(email) = lower(?2)
               LIMIT 1",
-                rusqlite::params![effective_school_id, effective_email],
+                rusqlite::params![school_for_staff, effective_email],
                 |row| row.get(0),
             )
             .optional()
@@ -2844,19 +2921,26 @@ fn sync_local_user_conn(
                   WHERE school_id = ?1 AND matricule LIKE '%-P-0001'
                   ORDER BY matricule
                   LIMIT 1",
-                rusqlite::params![effective_school_id],
+                rusqlite::params![school_for_staff],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| format!("Erreur recherche responsable: {}", e))?
         }
+    } else {
+        None
     };
 
+    let (default_first, default_last) = if session.is_super_admin && !is_direction {
+        ("Super", "Admin")
+    } else {
+        ("Direction", "Établissement")
+    };
     let f_name = clean_sync_optional(input.first_name)
-        .unwrap_or("Direction")
+        .unwrap_or(default_first)
         .to_string();
     let l_name = clean_sync_optional(input.last_name)
-        .unwrap_or("Établissement")
+        .unwrap_or(default_last)
         .to_string();
 
     match existing_profile {
@@ -2871,7 +2955,7 @@ fn sync_local_user_conn(
                         updated_at = CURRENT_TIMESTAMP
                   WHERE id = ?5",
                 rusqlite::params![
-                    effective_school_id,
+                    profile_school_id,
                     f_name,
                     l_name,
                     resolved_staff_id,
@@ -2892,7 +2976,7 @@ fn sync_local_user_conn(
                     staff_id   = excluded.staff_id,
                     deleted_at = NULL,
                     updated_at = CURRENT_TIMESTAMP",
-                rusqlite::params![profile_id, effective_user_id, effective_school_id, f_name, l_name, resolved_staff_id],
+                rusqlite::params![profile_id, effective_user_id, profile_school_id, f_name, l_name, resolved_staff_id],
             ).map_err(|e| format!("Erreur création profil: {}", e))?;
         }
     }
@@ -9459,7 +9543,8 @@ pub fn get_current_user_profile(
     let profile: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT p.first_name, p.last_name, p.phone FROM profiles p
-         WHERE p.user_id=?1 AND p.school_id=?2 AND p.deleted_at IS NULL
+         WHERE p.user_id=?1 AND (p.school_id=?2 OR p.school_id IS NULL) AND p.deleted_at IS NULL
+         ORDER BY (p.school_id=?2) DESC
          LIMIT 1",
             rusqlite::params![user_id, school_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -9500,7 +9585,7 @@ pub fn get_current_user_profile(
 
     // 3. Fiche personnel liée (rapprochement par email)
     let staff: Option<(String, Option<String>, Option<String>, Option<String>)> = match &email {
-        Some(mail) if !mail.trim().is_empty() => conn
+        Some(mail) if !mail.trim().is_empty() && !school_id.trim().is_empty() => conn
             .query_row(
                 "SELECT id, fonction, matricule, photo_url FROM staff
              WHERE school_id=?1 AND email IS NOT NULL AND lower(email)=lower(?2)
@@ -9513,13 +9598,16 @@ pub fn get_current_user_profile(
     };
 
     // 4. Nom de l'établissement
-    let school_name: Option<String> = conn
-        .query_row(
+    let school_name: Option<String> = if !school_id.trim().is_empty() {
+        conn.query_row(
             "SELECT name FROM schools WHERE id=?1",
             rusqlite::params![school_id],
             |row| row.get(0),
         )
-        .unwrap_or(None);
+        .unwrap_or(None)
+    } else {
+        None
+    };
 
     Ok(crate::models::CurrentUserProfile {
         first_name: profile.as_ref().and_then(|p| p.0.clone()),
@@ -11205,7 +11293,7 @@ mod auth_tests {
                 CREATE TABLE user_roles (
                     id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
-                    school_id TEXT NOT NULL,
+                    school_id TEXT,
                     role_id TEXT NOT NULL,
                     FOREIGN KEY(user_id) REFERENCES users(id),
                     FOREIGN KEY(school_id) REFERENCES schools(id),
@@ -11466,6 +11554,113 @@ mod auth_tests {
         let sess = crate::auth_guard::get_authenticated_user(&conn).unwrap();
         assert!(sess.is_super_admin);
         assert_eq!(sess.school_id, "school-custom-target");
+
+        crate::auth_guard::clear_session();
+    }
+
+    #[test]
+    fn test_establish_online_session_global_super_admin_detached_from_school() {
+        let _guard = crate::auth_guard::lock_test_session();
+        crate::auth_guard::clear_session();
+        let mut conn = setup_test_auth_db();
+
+        std::env::remove_var("SUPABASE_JWT_SECRET");
+
+        let auth_user = crate::auth_guard::CloudAuthUser {
+            id: "u-cloud-sa-global".to_string(),
+            email: Some("global-sa@orion.app".to_string()),
+        };
+        let cloud_roles = vec![crate::auth_guard::CloudUserRole {
+            school_id: None,
+            role_name: "SUPER_ADMIN".to_string(),
+        }];
+
+        let profile = establish_online_session_conn(
+            &mut conn,
+            &auth_user,
+            &cloud_roles,
+            None,
+            "token-sa-global",
+        )
+        .expect("La session SUPER_ADMIN globale sans école doit réussir");
+
+        assert_eq!(profile.school_id, "");
+        assert_eq!(profile.role_name.as_deref(), Some("SUPER_ADMIN"));
+
+        let fake_school_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schools WHERE id = 'school-main' OR id = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            fake_school_count, 0,
+            "Aucune école fictive school-main ne doit être créée"
+        );
+
+        let stored_role_school: Option<String> = conn
+            .query_row(
+                "SELECT ur.school_id FROM user_roles ur
+                 JOIN roles r ON r.id = ur.role_id
+                 WHERE ur.user_id = 'u-cloud-sa-global' AND r.name = 'SUPER_ADMIN'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_role_school, None);
+
+        let sync_input = SyncLocalUserInput {
+            token: Some("token-sa-global"),
+            user_id: "u-cloud-sa-global",
+            school_id: "",
+            school_name: "Établissement",
+            first_name: Some("Super"),
+            last_name: Some("Admin"),
+            staff_id: None,
+            role_name: Some("SUPER_ADMIN"),
+            short_name: None,
+            address: None,
+            city: None,
+            country: None,
+            phone_primary: None,
+            phone_secondary: None,
+            school_email: None,
+            website: None,
+            currency: None,
+            timezone: None,
+            logo_url: None,
+        };
+        sync_local_user_conn(&mut conn, &sync_input)
+            .expect("La synchronisation locale d'un SUPER_ADMIN global doit réussir");
+
+        let stored_profile_school: Option<String> = conn
+            .query_row(
+                "SELECT school_id FROM profiles WHERE user_id = 'u-cloud-sa-global'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_profile_school, None);
+
+        conn.execute(
+            "INSERT INTO schools (id, name) VALUES ('school-temp', 'École Temporaire')",
+            [],
+        )
+        .unwrap();
+        purge_school_data(&mut conn, "school-temp").unwrap();
+
+        let preserved_roles: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM user_roles WHERE user_id = 'u-cloud-sa-global'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            preserved_roles, 1,
+            "La purge d'une école ne doit jamais supprimer le SUPER_ADMIN global"
+        );
 
         crate::auth_guard::clear_session();
     }

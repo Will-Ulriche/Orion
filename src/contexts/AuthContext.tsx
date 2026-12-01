@@ -53,7 +53,8 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const getCurrentSchoolId = (): string => {
   const stored = localStorage.getItem('current_school_id');
-  return stored || '';
+  if (!stored || stored === 'school-main') return '';
+  return stored;
 };
 
 interface RestoredLoginProfile {
@@ -308,7 +309,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       localStorage.removeItem(LS_FORCED_ID);
       localStorage.removeItem(LS_FORCED_NAME);
       localStorage.removeItem(LS_PREV_ID);
-      if (prev) localStorage.setItem(LS_SCHOOL_ID, prev);
+      if (prev && prev !== 'school-main') {
+        localStorage.setItem(LS_SCHOOL_ID, prev);
+      } else {
+        localStorage.removeItem(LS_SCHOOL_ID);
+      }
     } catch (_) { /* storage indisponible */ }
     syncSchoolFromStorage();
     window.dispatchEvent(new Event(SCHOOL_CHANGED_EVENT));
@@ -413,7 +418,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       const userMeta = (activeSession.user.user_metadata as any) || {};
-      let schoolId = userMeta.school_id || localStorage.getItem('current_school_id') || '';
+      const forcedSchool = localStorage.getItem(LS_FORCED_ID) || '';
+      const rawStoredSchool = localStorage.getItem('current_school_id');
+      const sanitizedStoredSchool = rawStoredSchool && rawStoredSchool !== 'school-main' ? rawStoredSchool : '';
+      let schoolId = forcedSchool || userMeta.school_id || sanitizedStoredSchool || '';
       let schoolName = 'Établissement';
       let firstName: string = userMeta.first_name || '';
       let lastName: string = userMeta.last_name || '';
@@ -459,7 +467,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               const arr = Array.isArray(emb) ? emb : [emb];
               return arr.some((x: any) => String(x?.name || '').toUpperCase() === 'SUPER_ADMIN');
             });
-            if (!isCloudSuperAdmin && roleSchools.length > 0) {
+            if (isCloudSuperAdmin) {
+              if (forcedSchool) {
+                schoolId = forcedSchool;
+              } else if (!profileSchoolId && roleSchools.length === 0) {
+                schoolId = '';
+              }
+            } else if (roleSchools.length > 0) {
               const chosen = profileSchoolId && roleSchools.includes(profileSchoolId)
                 ? profileSchoolId
                 : (schoolId && roleSchools.includes(schoolId) ? schoolId : roleSchools[0]);
@@ -487,7 +501,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
           effectiveRoles = roleRes.roles;
         } else {
-          const offlineRes = await resolveUserRolesOffline(invoke, activeSession.user.id, schoolId || 'school-main');
+          const offlineRes = await resolveUserRolesOffline(invoke, activeSession.user.id, schoolId);
           if (offlineRes.error || offlineRes.roles.length === 0) {
             setRoles([]);
             setRolesLoaded(true);
@@ -515,10 +529,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        schoolId = schoolId || 'school-main';
-
         if (!isOnlineSession) {
-          localStorage.setItem('current_school_id', schoolId);
+          if (schoolId) {
+            localStorage.setItem('current_school_id', schoolId);
+          } else {
+            localStorage.removeItem('current_school_id');
+          }
           setSchoolId(schoolId);
           setRoles(effectiveRoles);
           setRolesLoaded(true);
@@ -530,7 +546,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           await invoke('establish_online_session', {
             token: accessToken,
-            schoolId,
+            schoolId: schoolId || null,
           });
           console.log('[AuthDiagnosis] establish_online_session OK. schoolId:', schoolId);
         } catch (tokErr) {
@@ -545,7 +561,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 setUser(refreshed.session.user ?? null);
                 await invoke('establish_online_session', {
                   token: accessToken,
-                  schoolId,
+                  schoolId: schoolId || null,
                 });
                 console.log('[AuthDiagnosis] establish_online_session OK après refresh JWT. schoolId:', schoolId);
                 message = '';
@@ -619,7 +635,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           try {
             await invoke('bootstrap_initial_super_admin', {
               token: accessToken,
-              schoolId,
+              schoolId: schoolId || null,
             });
           } catch (bErr) {
             console.debug('Amorçage initial SUPER_ADMIN:', bErr);
@@ -641,7 +657,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await revokeStoredOfflineToken();
         markOnlineConfigured();
         lastSyncedKeyRef.current = `${activeSession.user.id}:${accessToken || 'offline'}`;
-        localStorage.setItem('current_school_id', schoolId);
+        if (schoolId) {
+          localStorage.setItem('current_school_id', schoolId);
+        } else {
+          localStorage.removeItem('current_school_id');
+        }
         setSchoolId(schoolId);
         setRoles(effectiveRoles);
         setRolesLoaded(true);
@@ -864,8 +884,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSession(null);
       setUser(null);
     }
-    // Réinitialiser les privilèges : un changement de compte ne doit jamais
-    // conserver le rôle SUPER_ADMIN du compte précédent.
+    // Réinitialiser les privilèges et le mode visite établissement :
+    // un changement de compte ne doit jamais hériter du SUPER_ADMIN ou de l'école précédente.
+    try {
+      const hadSuperAdmin = roles.includes('SUPER_ADMIN');
+      const storedSchool = localStorage.getItem(LS_SCHOOL_ID);
+      localStorage.removeItem(LS_FORCED_ID);
+      localStorage.removeItem(LS_FORCED_NAME);
+      localStorage.removeItem(LS_PREV_ID);
+      if (hadSuperAdmin || storedSchool === 'school-main') {
+        localStorage.removeItem(LS_SCHOOL_ID);
+        setSchoolId('');
+      }
+      setForcedSchoolId(null);
+      setForcedSchoolName(null);
+    } catch (_) { /* storage indisponible */ }
     setRoles([]);
     setRolesLoaded(false);
     setAuthError(null);

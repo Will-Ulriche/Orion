@@ -36,6 +36,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/29_normalize_absent_scores.sql"),
     include_str!("../migrations/30_seed_comptable_role.sql"),
     include_str!("../migrations/31_license_token_storage.sql"),
+    include_str!("../migrations/32_detach_super_admin_school.sql"),
 ];
 
 pub(crate) fn run_migrations(conn: &Connection) -> Result<(), String> {
@@ -223,7 +224,7 @@ mod migration_tests {
 
         run_migrations(&conn).unwrap();
 
-        assert_eq!(user_version(&conn), 31);
+        assert_eq!(user_version(&conn), 32);
         assert!(object_exists(&conn, "table", "enrollments_legacy_v1"));
         assert!(object_exists(
             &conn,
@@ -401,7 +402,7 @@ mod migration_tests {
 
         run_migrations(&conn).unwrap();
 
-        assert_eq!(user_version(&conn), 31);
+        assert_eq!(user_version(&conn), 32);
         assert!(object_exists(&conn, "table", "enrollments_legacy_v1"));
         assert!(object_exists(
             &conn,
@@ -472,7 +473,7 @@ mod migration_tests {
 
         run_migrations(&conn).unwrap();
 
-        assert_eq!(user_version(&conn), 31);
+        assert_eq!(user_version(&conn), 32);
         let absent_score: f64 = conn
             .query_row("SELECT score FROM grades WHERE id = 'abs-bad'", [], |r| r.get(0))
             .unwrap();
@@ -488,10 +489,72 @@ mod migration_tests {
         let conn = Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
 
-        assert_eq!(user_version(&conn), 31);
+        assert_eq!(user_version(&conn), 32);
         assert_eq!(
             count(&conn, "SELECT COUNT(*) FROM roles WHERE name = 'COMPTABLE'"),
             1
+        );
+    }
+
+    #[test]
+    fn migration_32_detaches_super_admin_and_blocks_non_admin_null_school() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        run_migrations(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 31).unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO schools (id, name) VALUES ('school-main', 'École'), ('school-1', 'Lycée Test');
+             INSERT INTO users (id, email, status) VALUES
+                 ('u-sa', 'sa@orion.app', 'ACTIVE'),
+                 ('u-dir', 'dir@school1.com', 'ACTIVE');
+             INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES
+                 ('ur-sa', 'u-sa', 'school-main', 'role_admin'),
+                 ('ur-dir', 'u-dir', 'school-1', 'role_dir');
+             INSERT INTO profiles (id, user_id, school_id, first_name, last_name) VALUES
+                 ('prof-sa', 'u-sa', 'school-main', 'Super', 'Admin'),
+                 ('prof-dir', 'u-dir', 'school-1', 'Jean', 'Directeur');",
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        assert_eq!(user_version(&conn), 32);
+
+        let sa_role_school: Option<String> = conn
+            .query_row(
+                "SELECT school_id FROM user_roles WHERE user_id = 'u-sa'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sa_role_school, None);
+
+        let sa_profile_school: Option<String> = conn
+            .query_row(
+                "SELECT school_id FROM profiles WHERE user_id = 'u-sa'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sa_profile_school, None);
+
+        let dir_role_school: Option<String> = conn
+            .query_row(
+                "SELECT school_id FROM user_roles WHERE user_id = 'u-dir'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dir_role_school.as_deref(), Some("school-1"));
+
+        let err = conn.execute(
+            "INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES ('ur-bad', 'u-dir', NULL, 'role_dir')",
+            [],
+        );
+        assert!(
+            err.is_err(),
+            "Un rôle non SUPER_ADMIN ne doit jamais pouvoir être créé avec school_id NULL"
         );
     }
 }

@@ -245,16 +245,25 @@ pub fn revoke_user_session_tokens(conn: &Connection, user_id: &str) -> Result<()
 pub fn fetch_user_roles(conn: &Connection, user_id: &str, school_id: Option<&str>) -> Vec<String> {
     let mut roles = Vec::new();
 
-    if let Some(sch) = school_id {
-        if let Ok(mut stmt) = conn.prepare(
+    if let Some(raw_sch) = school_id {
+        let sch = raw_sch.trim();
+        let query = if sch.is_empty() {
+            "SELECT DISTINCT r.name FROM user_roles ur
+             JOIN roles r ON ur.role_id = r.id
+             WHERE ur.user_id = ?1 AND (ur.school_id IS NULL OR r.name = 'SUPER_ADMIN')"
+        } else {
             "SELECT DISTINCT r.name FROM user_roles ur
              JOIN roles r ON ur.role_id = r.id
              WHERE ur.user_id = ?1 AND (ur.school_id = ?2 OR r.name = 'SUPER_ADMIN')"
-        ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![user_id, sch], |row| row.get::<_, String>(0)) {
-                for r in rows.filter_map(Result::ok) {
-                    roles.push(r);
+        };
+        let extract_role = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
+        if let Ok(mut stmt) = conn.prepare(query) {
+            if sch.is_empty() {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![user_id], extract_role) {
+                    roles.extend(rows.filter_map(Result::ok));
                 }
+            } else if let Ok(rows) = stmt.query_map(rusqlite::params![user_id, sch], extract_role) {
+                roles.extend(rows.filter_map(Result::ok));
             }
         }
     } else if let Ok(mut stmt) = conn.prepare(
