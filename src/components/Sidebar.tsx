@@ -86,10 +86,14 @@ export default function Sidebar() {
     };
     window.addEventListener('orion:school-settings-updated', handleSettingsUpdated);
     window.addEventListener('orion:school-changed', fetchName);
+    window.addEventListener('orion:sync-completed', fetchName);
+    window.addEventListener('orion:license-validated', fetchName);
     return () => {
       cancelled = true;
       window.removeEventListener('orion:school-settings-updated', handleSettingsUpdated);
       window.removeEventListener('orion:school-changed', fetchName);
+      window.removeEventListener('orion:sync-completed', fetchName);
+      window.removeEventListener('orion:license-validated', fetchName);
     };
   }, [inSchoolMode, forcedSchoolName, schoolId]);
 

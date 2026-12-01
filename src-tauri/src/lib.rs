@@ -74,6 +74,7 @@ pub fn run() {
             // ── Session 3 : Sync Engine ──
             commands::trigger_sync,
             commands::retry_failed_mutations,
+            commands::retry_single_mutation,
             commands::enqueue_full_resync,
             commands::get_pending_mutations,
             commands::get_sync_conflicts,

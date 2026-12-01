@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { Session, User } from '@supabase/supabase-js';
 import { supabase } from '../lib/supabaseClient';
 import { invoke } from '@tauri-apps/api/core';
@@ -231,6 +231,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     inboxPending: number;
     lastError: string | null;
   } | null>(null);
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
+  const syncUserQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const lastSyncedKeyRef = useRef<string | null>(null);
 
   const markOnlineConfigured = () => {
     localStorage.setItem(LS_ONLINE_CONFIGURED, '1');
@@ -324,33 +327,55 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
    * et déclenche la synchronisation en arrière-plan avec suivi réactif de l'état.
    */
   const triggerInitialOrReconnectedSync = async (token?: string | null) => {
-    setIsSyncing(true);
-    try {
-      if (token && token !== 'offline') {
-        try {
-          await invoke('set_sync_access_token', { token });
-        } catch (tokErr) {
-          console.debug('[Sync] set_sync_access_token reporté:', tokErr);
-        }
-      }
-      const res: any = await invoke('trigger_sync');
-      console.log('[Sync] Synchronisation terminée:', res);
-      if (res) {
-        setSyncStatus({
-          pending: res.pending_count ?? 0,
-          inboxPending: res.inbox_pending ?? 0,
-          lastError: res.last_error ?? null,
-        });
-      }
-      setInitialSyncDone(true);
-      window.dispatchEvent(new Event('orion:sync-completed'));
-    } catch (err) {
-      console.debug('[Sync] Déclenchement de synchronisation non immédiat (en attente ou hors ligne):', err);
-      setInitialSyncDone(true);
-      window.dispatchEvent(new Event('orion:sync-completed'));
-    } finally {
-      setIsSyncing(false);
+    if (syncInFlightRef.current) {
+      return syncInFlightRef.current;
     }
+
+    const run = (async () => {
+      setIsSyncing(true);
+      try {
+        if (token && token !== 'offline') {
+          try {
+            await invoke('set_sync_access_token', { token });
+          } catch (tokErr) {
+            console.debug('[Sync] set_sync_access_token reporté:', tokErr);
+          }
+        }
+        let res: any = await invoke('trigger_sync');
+        // Si un autre cycle Rust (boucle auto) était déjà verrouillé sur SYNC_RUN_MUTEX,
+        // attendre la fin effective avant d'émettre orion:sync-completed.
+        let polls = 0;
+        while (res?.engine_status === 'SYNCING' && polls < 120) {
+          await new Promise((r) => setTimeout(r, 500));
+          polls += 1;
+          try {
+            res = await invoke('get_sync_status');
+          } catch {
+            break;
+          }
+        }
+        console.log('[Sync] Synchronisation terminée:', res);
+        if (res) {
+          setSyncStatus({
+            pending: res.pending_count ?? 0,
+            inboxPending: res.inbox_pending ?? 0,
+            lastError: res.last_error ?? null,
+          });
+        }
+        setInitialSyncDone(true);
+        window.dispatchEvent(new Event('orion:sync-completed'));
+      } catch (err) {
+        console.debug('[Sync] Déclenchement de synchronisation non immédiat (en attente ou hors ligne):', err);
+        setInitialSyncDone(true);
+        window.dispatchEvent(new Event('orion:sync-completed'));
+      } finally {
+        syncInFlightRef.current = null;
+        setIsSyncing(false);
+      }
+    })();
+
+    syncInFlightRef.current = run;
+    return run;
   };
 
   const triggerSync = async () => {
@@ -359,207 +384,279 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const syncUserToLocalDb = async (userSession: Session | null) => {
     if (!userSession?.user) return;
+    const key = `${userSession.user.id}:${userSession.access_token || 'offline'}`;
+    if (lastSyncedKeyRef.current === key) {
+      return;
+    }
 
-    const accessToken = userSession.access_token;
-    const isOnlineSession = !!accessToken && accessToken !== 'offline';
-    const userMeta = (userSession.user.user_metadata as any) || {};
-    let schoolId = userMeta.school_id || localStorage.getItem('current_school_id') || '';
-    let schoolName = 'Établissement';
-    let firstName: string = userMeta.first_name || '';
-    let lastName: string = userMeta.last_name || '';
-    let staffId: string | null = null;
-    let school: any = null;
+    const prev = syncUserQueueRef.current;
+    const run = prev.catch(() => {}).then(async () => {
+      if (lastSyncedKeyRef.current === key) return;
+      let activeSession = userSession;
+      let accessToken = activeSession.access_token;
+      const isOnlineSession = !!accessToken && accessToken !== 'offline';
 
-    try {
-      let effectiveRoles: string[] = [];
-      if (isOnlineSession) {
+      // Si la session restaurée depuis le cache local a un JWT expiré (ou sur le point d'expirer),
+      // rafraîchir le token auprès de Supabase Auth AVANT de contacter le module de sécurité Rust.
+      if (isOnlineSession && activeSession.expires_at && activeSession.expires_at * 1000 < Date.now() + 30_000) {
         try {
-          const { data: prof } = await supabase
-            .from('profiles')
-            .select('school_id, first_name, last_name, staff_id')
-            .eq('user_id', userSession.user.id)
-            .limit(1)
-            .maybeSingle();
-          if (prof) {
-            if ((prof as any)?.first_name) firstName = (prof as any).first_name;
-            if ((prof as any)?.last_name) lastName = (prof as any).last_name;
-            if ((prof as any)?.school_id) schoolId = (prof as any).school_id;
-            if ((prof as any)?.staff_id) staffId = (prof as any).staff_id;
+          const { data: refreshed } = await supabase.auth.refreshSession();
+          if (refreshed?.session?.access_token) {
+            activeSession = refreshed.session;
+            accessToken = refreshed.session.access_token;
+            setSession(refreshed.session);
+            setUser(refreshed.session.user ?? null);
           }
-        } catch (profileErr) {
-          console.warn('Erreur profil cloud:', profileErr);
+        } catch (refreshErr) {
+          console.warn('[AuthDiagnosis] Rafraîchissement préventif JWT échoué:', refreshErr);
         }
+      }
 
-        // Si schoolId est vide à ce stade (profil non lu), tenter de le récupérer
-        // depuis user_roles avant de faire une résolution incomplète.
-        if (!schoolId) {
+      const userMeta = (activeSession.user.user_metadata as any) || {};
+      let schoolId = userMeta.school_id || localStorage.getItem('current_school_id') || '';
+      let schoolName = 'Établissement';
+      let firstName: string = userMeta.first_name || '';
+      let lastName: string = userMeta.last_name || '';
+      let staffId: string | null = null;
+      let school: any = null;
+
+      try {
+        let effectiveRoles: string[] = [];
+        if (isOnlineSession) {
+          let profileSchoolId: string | null = null;
           try {
-            const { data: roleSchoolData } = await supabase
-              .from('user_roles')
-              .select('school_id')
-              .eq('user_id', userSession.user.id)
-              .not('school_id', 'is', null)
+            const { data: prof } = await supabase
+              .from('profiles')
+              .select('school_id, first_name, last_name, staff_id')
+              .eq('user_id', activeSession.user.id)
               .limit(1)
               .maybeSingle();
-            if (roleSchoolData?.school_id) {
-              schoolId = roleSchoolData.school_id;
+            if (prof) {
+              if ((prof as any)?.first_name) firstName = (prof as any).first_name;
+              if ((prof as any)?.last_name) lastName = (prof as any).last_name;
+              if ((prof as any)?.school_id) {
+                profileSchoolId = (prof as any).school_id;
+                schoolId = (prof as any).school_id;
+              }
+              if ((prof as any)?.staff_id) staffId = (prof as any).staff_id;
+            }
+          } catch (profileErr) {
+            console.warn('Erreur profil cloud:', profileErr);
+          }
+
+          // Vérifier les établissements réellement attribués dans user_roles afin d'éviter
+          // qu'un ancien `current_school_id` dans localStorage ne fasse échouer establish_online_session.
+          try {
+            const { data: roleRows } = await supabase
+              .from('user_roles')
+              .select('school_id, roles(name)')
+              .eq('user_id', activeSession.user.id);
+            const roleSchools = (roleRows ?? [])
+              .map((r: any) => (typeof r?.school_id === 'string' ? r.school_id.trim() : ''))
+              .filter(Boolean);
+            const isCloudSuperAdmin = (roleRows ?? []).some((r: any) => {
+              const emb = r?.roles;
+              const arr = Array.isArray(emb) ? emb : [emb];
+              return arr.some((x: any) => String(x?.name || '').toUpperCase() === 'SUPER_ADMIN');
+            });
+            if (!isCloudSuperAdmin && roleSchools.length > 0) {
+              const chosen = profileSchoolId && roleSchools.includes(profileSchoolId)
+                ? profileSchoolId
+                : (schoolId && roleSchools.includes(schoolId) ? schoolId : roleSchools[0]);
+              if (chosen && chosen !== schoolId) {
+                console.log('[AuthDiagnosis] schoolId récupéré depuis user_roles:', chosen);
+                schoolId = chosen;
+              } else if (!schoolId && chosen) {
+                schoolId = chosen;
+                console.log('[AuthDiagnosis] schoolId récupéré depuis user_roles:', schoolId);
+              }
+            } else if (!schoolId && roleSchools.length > 0) {
+              schoolId = roleSchools[0];
               console.log('[AuthDiagnosis] schoolId récupéré depuis user_roles:', schoolId);
             }
           } catch (_) {}
+
+          const roleRes = await resolveUserRolesOnline(supabase, activeSession.user.id, schoolId);
+          console.log('[AuthDiagnosis] resolveUserRolesOnline:', { userId: activeSession.user.id, schoolId, roles: roleRes.roles, error: roleRes.error });
+          if (roleRes.error || roleRes.roles.length === 0) {
+            console.error('[AuthDiagnosis] Aucun rôle résolu. userId:', activeSession.user.id, 'schoolId:', schoolId, 'Erreur:', roleRes.error);
+            setRoles([]);
+            setRolesLoaded(true);
+            setAuthError(roleRes.error || "Aucun rôle valide attribué à ce compte. Privilèges bloqués.");
+            return;
+          }
+          effectiveRoles = roleRes.roles;
+        } else {
+          const offlineRes = await resolveUserRolesOffline(invoke, activeSession.user.id, schoolId || 'school-main');
+          if (offlineRes.error || offlineRes.roles.length === 0) {
+            setRoles([]);
+            setRolesLoaded(true);
+            setAuthError(offlineRes.error || "Aucun rôle enregistré localement. Privilèges bloqués.");
+            return;
+          }
+          effectiveRoles = offlineRes.roles;
         }
 
-        const roleRes = await resolveUserRolesOnline(supabase, userSession.user.id, schoolId);
-        console.log('[AuthDiagnosis] resolveUserRolesOnline:', { userId: userSession.user.id, schoolId, roles: roleRes.roles, error: roleRes.error });
-        if (roleRes.error || roleRes.roles.length === 0) {
-          console.error('[AuthDiagnosis] Aucun rôle résolu. userId:', userSession.user.id, 'schoolId:', schoolId, 'Erreur:', roleRes.error);
-          setRoles([]);
-          setRolesLoaded(true);
-          setAuthError(roleRes.error || "Aucun rôle valide attribué à ce compte. Privilèges bloqués.");
-          return;
-        }
-        effectiveRoles = roleRes.roles;
-      } else {
-        const offlineRes = await resolveUserRolesOffline(invoke, userSession.user.id, schoolId || 'school-main');
-        if (offlineRes.error || offlineRes.roles.length === 0) {
-          setRoles([]);
-          setRolesLoaded(true);
-          setAuthError(offlineRes.error || "Aucun rôle enregistré localement. Privilèges bloqués.");
-          return;
-        }
-        effectiveRoles = offlineRes.roles;
-      }
-
-      if (isOnlineSession) {
-        if (schoolId) {
-          try {
-            const { data: sch } = await supabase
-              .from('schools')
-              .select('name, short_name, address, city, country, phone_primary, phone_secondary, email, website, currency, timezone, logo_url')
-              .eq('id', schoolId)
-              .maybeSingle();
-            if (sch) {
-              school = sch;
-              if ((sch as any).name) schoolName = (sch as any).name;
+        if (isOnlineSession) {
+          if (schoolId) {
+            try {
+              const { data: sch } = await supabase
+                .from('schools')
+                .select('name, short_name, address, city, country, phone_primary, phone_secondary, email, website, currency, timezone, logo_url')
+                .eq('id', schoolId)
+                .maybeSingle();
+              if (sch) {
+                school = sch;
+                if ((sch as any).name) schoolName = (sch as any).name;
+              }
+            } catch (schoolErr) {
+              console.warn('Erreur lecture établissement cloud:', schoolErr);
             }
-          } catch (schoolErr) {
-            console.warn('Erreur lecture établissement cloud:', schoolErr);
           }
         }
-      }
 
-      schoolId = schoolId || 'school-main';
-      localStorage.setItem('current_school_id', schoolId);
-      setSchoolId(schoolId);
+        schoolId = schoolId || 'school-main';
 
-      if (!isOnlineSession) {
-        setRoles(effectiveRoles);
-        setRolesLoaded(true);
-        setAuthError(null);
-        setLoading(false);
-        return;
-      }
-
-      try {
-        await invoke('establish_online_session', {
-          token: accessToken,
-          schoolId,
-        });
-        console.log('[AuthDiagnosis] establish_online_session OK. schoolId:', schoolId);
-      } catch (tokErr) {
-        const message = tokErr instanceof Error ? tokErr.message : String(tokErr);
-        const networkFailure = /Impossible de contacter|Impossible de lire|statut HTTP 5|timeout|délai/i.test(message);
-        // Un mauvais schoolId (ex: 'school-main' ou UUID non encore propagé) ne doit pas
-        // forcer la déconnexion si les rôles cloud ont déjà été validés par Supabase.
-        const schoolMismatch = /Accès refusé|établissement|autorisé|school-main/i.test(message);
-        console.error('[AuthDiagnosis] establish_online_session ERREUR:', message, '| schoolId envoyé:', schoolId, '| userId:', userSession.user.id);
-        setRoles(effectiveRoles);
-        setRolesLoaded(true);
-        setLoading(false);
-        if (networkFailure) {
-          setAuthError('Connexion cloud indisponible. Session locale conservée.');
-          return;
-        }
-        if (schoolMismatch) {
-          console.warn('[AuthDiagnosis] Établissement non reconnu dans Rust mais rôles cloud validés. Session maintenue.');
+        if (!isOnlineSession) {
+          localStorage.setItem('current_school_id', schoolId);
+          setSchoolId(schoolId);
+          setRoles(effectiveRoles);
+          setRolesLoaded(true);
           setAuthError(null);
+          setLoading(false);
           return;
         }
-        await supabase.auth.signOut().catch(() => { });
-        setSession(null);
-        setUser(null);
-        setRoles([]);
-        setRolesLoaded(true);
-        setAuthError("Échec de vérification de session avec le module de sécurité.");
-        return;
-      }
 
-      try {
-        await invoke('sync_local_user', {
-          token: accessToken,
-          userId: userSession.user.id,
-          email: userSession.user.email || '',
-          schoolId,
-          schoolName,
-          firstName,
-          lastName,
-          staffId,
-          roleName: effectiveRoles[0] ?? null,
-          shortName: school?.short_name ?? null,
-          address: school?.address ?? null,
-          city: school?.city ?? null,
-          country: school?.country ?? null,
-          phonePrimary: school?.phone_primary ?? null,
-          phoneSecondary: school?.phone_secondary ?? null,
-          schoolEmail: school?.email ?? null,
-          website: school?.website ?? null,
-          currency: school?.currency ?? null,
-          timezone: school?.timezone ?? null,
-          logoUrl: school?.logo_url ?? null,
-        });
-      } catch (syncErr) {
-        console.error('Erreur sync_local_user:', syncErr);
-        setRoles([]);
-        setRolesLoaded(true);
-        setLoading(false);
-        setAuthError(`Erreur de synchronisation locale sécurisée. Détail : ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`);
-        return;
-      }
-
-      if (effectiveRoles.includes('SUPER_ADMIN')) {
         try {
-          await invoke('bootstrap_initial_super_admin', {
+          await invoke('establish_online_session', {
             token: accessToken,
             schoolId,
           });
-        } catch (bErr) {
-          console.debug('Amorçage initial SUPER_ADMIN:', bErr);
-        }
-      }
+          console.log('[AuthDiagnosis] establish_online_session OK. schoolId:', schoolId);
+        } catch (tokErr) {
+          let message = tokErr instanceof Error ? tokErr.message : String(tokErr);
+          if (/401|expiré|invalide/i.test(message)) {
+            try {
+              const { data: refreshed } = await supabase.auth.refreshSession();
+              if (refreshed?.session?.access_token && refreshed.session.access_token !== accessToken) {
+                accessToken = refreshed.session.access_token;
+                activeSession = refreshed.session;
+                setSession(refreshed.session);
+                setUser(refreshed.session.user ?? null);
+                await invoke('establish_online_session', {
+                  token: accessToken,
+                  schoolId,
+                });
+                console.log('[AuthDiagnosis] establish_online_session OK après refresh JWT. schoolId:', schoolId);
+                message = '';
+              }
+            } catch (retryErr) {
+              message = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            }
+          }
 
-      for (const roleName of effectiveRoles) {
+          if (message) {
+            const networkFailure = /Impossible de contacter|Impossible de lire|statut HTTP 5|timeout|délai/i.test(message);
+            // Un mauvais schoolId (ex: 'school-main' ou UUID non encore propagé) ne doit pas
+            // forcer la déconnexion si les rôles cloud ont déjà été validés par Supabase.
+            const schoolMismatch = /Accès refusé|établissement|autorisé|school-main/i.test(message);
+            console.error('[AuthDiagnosis] establish_online_session ERREUR:', message, '| schoolId envoyé:', schoolId, '| userId:', activeSession.user.id);
+            setRoles(effectiveRoles);
+            setRolesLoaded(true);
+            setLoading(false);
+            if (networkFailure) {
+              setAuthError('Connexion cloud indisponible. Session locale conservée.');
+              return;
+            }
+            if (schoolMismatch) {
+              console.warn('[AuthDiagnosis] Établissement non reconnu dans Rust mais rôles cloud validés. Session maintenue.');
+              setAuthError(null);
+              return;
+            }
+            await supabase.auth.signOut().catch(() => { });
+            setSession(null);
+            setUser(null);
+            setRoles([]);
+            setRolesLoaded(true);
+            setAuthError(`Échec de vérification de session avec le module de sécurité : ${message}`);
+            return;
+          }
+        }
+
         try {
-          await invoke('set_local_user_role', {
-            userId: userSession.user.id,
+          await invoke('sync_local_user', {
+            token: accessToken,
+            userId: activeSession.user.id,
+            email: activeSession.user.email || '',
             schoolId,
-            roleName,
+            schoolName,
+            firstName,
+            lastName,
+            staffId,
+            roleName: effectiveRoles[0] ?? null,
+            shortName: school?.short_name ?? null,
+            address: school?.address ?? null,
+            city: school?.city ?? null,
+            country: school?.country ?? null,
+            phonePrimary: school?.phone_primary ?? null,
+            phoneSecondary: school?.phone_secondary ?? null,
+            schoolEmail: school?.email ?? null,
+            website: school?.website ?? null,
+            currency: school?.currency ?? null,
+            timezone: school?.timezone ?? null,
+            logoUrl: school?.logo_url ?? null,
           });
-        } catch (rErr) {
-          console.warn('Erreur set_local_user_role:', rErr);
+        } catch (syncErr) {
+          console.error('Erreur sync_local_user:', syncErr);
+          setRoles([]);
+          setRolesLoaded(true);
+          setLoading(false);
+          setAuthError(`Erreur de synchronisation locale sécurisée. Détail : ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`);
+          return;
         }
-      }
 
-      await revokeStoredOfflineToken();
-      markOnlineConfigured();
-      setRoles(effectiveRoles);
-      setRolesLoaded(true);
-      setAuthError(null);
-      void triggerInitialOrReconnectedSync(accessToken);
-    } catch (err: any) {
-      console.error("Erreur de synchronisation locale de l'utilisateur:", err);
-      setRoles([]);
-      setRolesLoaded(true);
-      setAuthError(err?.message || "Erreur de chargement des privilèges.");
-    }
+        if (effectiveRoles.includes('SUPER_ADMIN')) {
+          try {
+            await invoke('bootstrap_initial_super_admin', {
+              token: accessToken,
+              schoolId,
+            });
+          } catch (bErr) {
+            console.debug('Amorçage initial SUPER_ADMIN:', bErr);
+          }
+        }
+
+        for (const roleName of effectiveRoles) {
+          try {
+            await invoke('set_local_user_role', {
+              userId: activeSession.user.id,
+              schoolId,
+              roleName,
+            });
+          } catch (rErr) {
+            console.warn('Erreur set_local_user_role:', rErr);
+          }
+        }
+
+        await revokeStoredOfflineToken();
+        markOnlineConfigured();
+        lastSyncedKeyRef.current = `${activeSession.user.id}:${accessToken || 'offline'}`;
+        localStorage.setItem('current_school_id', schoolId);
+        setSchoolId(schoolId);
+        setRoles(effectiveRoles);
+        setRolesLoaded(true);
+        setAuthError(null);
+        void triggerInitialOrReconnectedSync(accessToken);
+      } catch (err: any) {
+        console.error("Erreur de synchronisation locale de l'utilisateur:", err);
+        setRoles([]);
+        setRolesLoaded(true);
+        setAuthError(err?.message || "Erreur de chargement des privilèges.");
+      }
+    });
+
+    syncUserQueueRef.current = run;
+    return run;
   };
 
   useEffect(() => {
@@ -648,13 +745,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(session.user ?? null);
         syncUserToLocalDb(session);
 
-        // Renouvellement ou mise à jour du JWT dans le moteur Rust
+        // Renouvellement du JWT dans le moteur Rust
         if (session.access_token && session.access_token !== 'offline') {
-          if (event === 'TOKEN_REFRESHED' || event === 'SIGNED_IN') {
+          if (event === 'TOKEN_REFRESHED') {
             void triggerInitialOrReconnectedSync(session.access_token);
           }
         }
       } else {
+        lastSyncedKeyRef.current = null;
         // En cas de déconnexion, vider le token de sync dans Rust
         try {
           invoke('set_sync_access_token', { token: null }).catch(() => {});

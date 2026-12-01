@@ -113,6 +113,14 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
   const [activationSuccess, setActivationSuccess] = useState('');
   const [showActivation, setShowActivation] = useState(false);
 
+  // Notifier les composants (ex: YearContext, tableaux de bord) dès que la licence locale
+  // vient d'être validée et sauvegardée dans SQLite.
+  useEffect(() => {
+    if (checkStatus === 'valid' || checkStatus === 'offline_grace') {
+      window.dispatchEvent(new Event('orion:license-validated'));
+    }
+  }, [checkStatus]);
+
   // ── Vérification ────────────────────────────────────────────
   const checkLicense = useCallback(async () => {
     // Le SUPER_ADMIN ne fait jamais de vérification de licence.

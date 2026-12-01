@@ -186,8 +186,21 @@ export default function Classes() {
     }
   };
 
-  useEffect(() => { loadClasses(); }, [selectedYear]);
+  useEffect(() => { loadClasses(); }, [selectedYear, schoolId]);
   useEffect(() => { loadStructure(); }, [schoolId]);
+
+  useEffect(() => {
+    const onRefresh = () => {
+      loadClasses();
+      loadStructure();
+    };
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, [selectedYear, schoolId]);
 
   const handleSectionChange = (sectionId: string) => {
     setForm(f => ({ ...f, section_id: sectionId, level_id: '', series_id: '', level: '' }));

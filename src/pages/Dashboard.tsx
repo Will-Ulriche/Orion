@@ -17,9 +17,12 @@ interface DeviceInfo {
 }
 
 interface SyncStatus {
-  pending: number;
-  failed: number;
-  conflict: number;
+  engine_status: string;
+  pending_count: number;
+  failed_count: number;
+  conflict_count: number;
+  inbox_pending: number;
+  last_error: string | null;
 }
 
 interface SchoolStats {
@@ -125,7 +128,7 @@ export default function Dashboard() {
   // Profil de l'utilisateur connecté
   const userId = user?.id ?? '';
 
-  useEffect(() => {
+  const loadProfile = useCallback(() => {
     if (!userId || !schoolId) {
       setProfile(null);
       return;
@@ -137,6 +140,24 @@ export default function Dashboard() {
         setProfile(null);
       });
   }, [userId, schoolId]);
+
+  useEffect(() => { loadProfile(); }, [loadProfile]);
+
+  useEffect(() => {
+    const onRefresh = () => {
+      refreshSync();
+      loadStats();
+      loadProfile();
+    };
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    window.addEventListener('orion:school-changed', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+      window.removeEventListener('orion:school-changed', onRefresh);
+    };
+  }, [loadStats, loadProfile]);
 
   const show = (v: number | undefined) => (v === undefined ? '—' : v);
 
@@ -165,8 +186,9 @@ export default function Dashboard() {
         >
           {isOnline ? <Wifi size={13} className="text-emerald-500" /> : <WifiOff size={13} className="text-orange-500" />}
           <span>{isOnline ? 'En ligne' : 'Hors ligne'}</span>
-          {(syncStatus?.pending ?? 0) > 0 && <span className="text-slate-400">· {syncStatus?.pending} en attente</span>}
-          {(syncStatus?.failed ?? 0) > 0 && <span className="text-red-400">· {syncStatus?.failed} erreurs</span>}
+          {(syncStatus?.pending_count ?? 0) > 0 && <span className="text-slate-400">· {syncStatus?.pending_count} en attente</span>}
+          {(syncStatus?.inbox_pending ?? 0) > 0 && <span className="text-indigo-500">· {syncStatus?.inbox_pending} à appliquer</span>}
+          {(syncStatus?.failed_count ?? 0) > 0 && <span className="text-red-500">· {syncStatus?.failed_count} erreurs</span>}
         </button>
       </div>
 

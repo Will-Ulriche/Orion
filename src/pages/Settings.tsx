@@ -191,10 +191,20 @@ export default function Settings() {
   const [activeTab, setActiveTab] = useState<'general' | 'identity' | 'years' | 'updates'>('general');
 
   useEffect(() => {
-    invoke('get_school_settings', { schoolId })
-      .then((data: any) => {
-        if (data) setFormData(prev => ({ ...prev, ...data }));
-      }).catch(console.error);
+    const loadSettings = () => {
+      if (!schoolId) return;
+      invoke('get_school_settings', { schoolId })
+        .then((data: any) => {
+          if (data) setFormData(prev => ({ ...prev, ...data }));
+        }).catch(console.error);
+    };
+    loadSettings();
+    window.addEventListener('orion:sync-completed', loadSettings);
+    window.addEventListener('orion:license-validated', loadSettings);
+    return () => {
+      window.removeEventListener('orion:sync-completed', loadSettings);
+      window.removeEventListener('orion:license-validated', loadSettings);
+    };
   }, [schoolId]);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {

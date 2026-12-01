@@ -65,6 +65,8 @@ const REMOTE_COLUMNS: &[(&str, &[&str])] = &[
             "academic_year_id",
             "name",
             "level",
+            "level_id",
+            "series_id",
             "created_at",
             "updated_at",
         ],
@@ -1336,11 +1338,7 @@ pub fn establish_online_session_conn(
             if authorized_schools.iter().any(|s| s == req) {
                 req.to_string()
             } else {
-                eprintln!(
-                    "[establish_online_session] school_id '{}' absent des écoles autorisées {:?}, repli sur première école autorisée",
-                    req, authorized_schools
-                );
-                authorized_schools[0].clone()
+                return Err(format!("Accès refusé à l'établissement '{}'.", req));
             }
         } else {
             authorized_schools[0].clone()
@@ -1351,6 +1349,31 @@ pub fn establish_online_session_conn(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("Impossible de démarrer la transaction SQLite : {}", e))?;
+
+    // Si une ancienne ligne locale/seed (id != user_id) utilise le même email ou username,
+    // vérifier qu'elle n'est pas suspendue puis lever l'ambiguïté UNIQUE avant l'INSERT.
+    let email_collision: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, status FROM users WHERE LOWER(email) = LOWER(?1) AND id != ?2 LIMIT 1",
+            rusqlite::params![email, user_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("Erreur lecture collision email : {}", e))?;
+    if let Some((old_id, old_status)) = email_collision {
+        if old_status != "ACTIVE" {
+            return Err("Ce compte est suspendu ou inactif dans la base locale.".to_string());
+        }
+        tx.execute(
+            "UPDATE users SET email = email || '.relinked.' || substr(id, 1, 8), username = NULL WHERE id = ?1",
+            rusqlite::params![old_id],
+        )
+        .map_err(|e| format!("Erreur réassociation utilisateur : {}", e))?;
+    }
+    let _ = tx.execute(
+        "UPDATE users SET username = NULL WHERE LOWER(username) = LOWER(?1) AND id != ?2",
+        rusqlite::params![email, user_id],
+    );
 
     tx.execute(
         "INSERT INTO users (id, email, username, status) VALUES (?1, ?2, ?2, 'ACTIVE')
@@ -1587,6 +1610,50 @@ pub fn retry_failed_mutations(app: tauri::AppHandle) -> Result<usize, String> {
         .join("orion.sqlite");
 
     crate::sync::retry_failed_mutations_internal(&db_path)
+}
+
+#[tauri::command]
+pub fn retry_single_mutation(
+    mutation_id: String,
+    school_id: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+) -> Result<bool, String> {
+    {
+        let conn = state
+            .0
+            .lock()
+            .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
+        let mut_school: Option<String> = conn
+            .query_row(
+                "SELECT school_id FROM pending_mutations WHERE id = ?1",
+                rusqlite::params![mutation_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        let target_school = mut_school
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| school_id.filter(|s| !s.trim().is_empty()));
+
+        if let Some(sid) = target_school {
+            crate::auth_guard::authorize(
+                &conn,
+                &sid,
+                &["DIRECTION", "SECRETAIRE", "COMPTABLE", "BIBLIOTHECAIRE"],
+            )?;
+        } else {
+            crate::auth_guard::require_super_admin(&conn)?;
+        }
+    }
+
+    let db_path = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Impossible de trouver le dossier de données : {}", e))?
+        .join("orion.sqlite");
+
+    crate::sync::retry_single_mutation_internal(&db_path, &mutation_id)
 }
 
 /// Liste canonique de tous les types d'entités synchronisables avec Supabase.
@@ -2705,6 +2772,16 @@ fn sync_local_user_conn(
         ],
     ).map_err(|e| format!("Erreur sync école: {}", e))?;
 
+    let _ = tx.execute(
+        "UPDATE users SET email = email || '.relinked.' || substr(id, 1, 8), username = NULL
+         WHERE LOWER(email) = LOWER(?1) AND id != ?2 AND status = 'ACTIVE'",
+        rusqlite::params![effective_email, effective_user_id],
+    );
+    let _ = tx.execute(
+        "UPDATE users SET username = NULL WHERE LOWER(username) = LOWER(?1) AND id != ?2",
+        rusqlite::params![effective_email, effective_user_id],
+    );
+
     tx.execute(
         "INSERT INTO users (id, email, username, status) VALUES (?1, ?2, ?2, 'ACTIVE')
          ON CONFLICT(id) DO UPDATE SET email = excluded.email,
@@ -3460,8 +3537,8 @@ pub fn update_student(
     let mutation_id = uuid::Uuid::new_v4().to_string();
     let payload = serde_json::to_string(&student).map_err(|e| e.to_string())?;
     conn.execute(
-        "INSERT INTO pending_mutations (id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![mutation_id, "students", student.id, "UPDATE", payload]
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![mutation_id, school_id, "students", student.id, "UPDATE", payload]
     ).map_err(|e| e.to_string())?;
 
     Ok(())
@@ -3507,25 +3584,61 @@ pub fn migrate_student(
     }
 
     let enrollment_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
     tx.execute(
-        "INSERT INTO enrollments (id, school_id, academic_year_id, student_id, class_id, enrollment_type, status)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ACTIVE')",
-        rusqlite::params![enrollment_id, school_id, target_academic_year_id, student_id, target_class_id, enrollment_type],
+        "INSERT INTO enrollments (id, school_id, academic_year_id, student_id, class_id, enrollment_type, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ACTIVE', ?7, ?7)",
+        rusqlite::params![enrollment_id, school_id, target_academic_year_id, student_id, target_class_id, enrollment_type, now],
     ).map_err(|e| e.to_string())?;
+
+    let enrollment_payload = serde_json::json!({
+        "id": enrollment_id,
+        "school_id": school_id,
+        "academic_year_id": target_academic_year_id,
+        "student_id": student_id,
+        "class_id": target_class_id,
+        "enrollment_type": enrollment_type,
+        "status": "ACTIVE",
+        "created_at": now,
+        "updated_at": now
+    });
+    tx.execute(
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload)
+         VALUES (?1, ?2, 'enrollments', ?3, 'INSERT', ?4)",
+        rusqlite::params![uuid::Uuid::new_v4().to_string(), school_id, enrollment_id, enrollment_payload.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
 
     let history_id = uuid::Uuid::new_v4().to_string();
     tx.execute(
-        "INSERT INTO enrollment_history (id, enrollment_id, student_id, academic_year_id, reason)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO enrollment_history (id, enrollment_id, student_id, academic_year_id, reason, changed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![
             history_id,
             enrollment_id,
             student_id,
             target_academic_year_id,
-            enrollment_type
+            enrollment_type,
+            now
         ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let history_payload = serde_json::json!({
+        "id": history_id,
+        "school_id": school_id,
+        "enrollment_id": enrollment_id,
+        "student_id": student_id,
+        "academic_year_id": target_academic_year_id,
+        "reason": enrollment_type,
+        "changed_at": now
+    });
+    tx.execute(
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload)
+         VALUES (?1, ?2, 'enrollment_history', ?3, 'INSERT', ?4)",
+        rusqlite::params![uuid::Uuid::new_v4().to_string(), school_id, history_id, history_payload.to_string()],
     )
     .map_err(|e| e.to_string())?;
 
@@ -3556,6 +3669,7 @@ pub fn bulk_migrate_students(
     crate::auth_guard::authorize(&conn, &school_id, &["DIRECTION", "SECRETAIRE"])?;
     ensure_year_is_open(&conn, &school_id, &target_academic_year_id)?;
 
+    let now = chrono::Utc::now().to_rfc3339();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
     for item in students {
@@ -3586,16 +3700,48 @@ pub fn bulk_migrate_students(
         let enrollment_id = uuid::Uuid::new_v4().to_string();
 
         tx.execute(
-            "INSERT INTO enrollments (id, school_id, academic_year_id, student_id, class_id, enrollment_type, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ACTIVE')",
-            rusqlite::params![enrollment_id, school_id, target_academic_year_id, item.student_id, item.target_class_id, item.enrollment_type],
+            "INSERT INTO enrollments (id, school_id, academic_year_id, student_id, class_id, enrollment_type, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ACTIVE', ?7, ?7)",
+            rusqlite::params![enrollment_id, school_id, target_academic_year_id, item.student_id, item.target_class_id, item.enrollment_type, now],
+        ).map_err(|e| e.to_string())?;
+
+        let enrollment_payload = serde_json::json!({
+            "id": enrollment_id,
+            "school_id": school_id,
+            "academic_year_id": target_academic_year_id,
+            "student_id": item.student_id,
+            "class_id": item.target_class_id,
+            "enrollment_type": item.enrollment_type,
+            "status": "ACTIVE",
+            "created_at": now,
+            "updated_at": now
+        });
+        tx.execute(
+            "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload)
+             VALUES (?1, ?2, 'enrollments', ?3, 'INSERT', ?4)",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), school_id, enrollment_id, enrollment_payload.to_string()],
         ).map_err(|e| e.to_string())?;
 
         let history_id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO enrollment_history (id, enrollment_id, student_id, academic_year_id, reason)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![history_id, enrollment_id, item.student_id, target_academic_year_id, item.enrollment_type]
+            "INSERT INTO enrollment_history (id, enrollment_id, student_id, academic_year_id, reason, changed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![history_id, enrollment_id, item.student_id, target_academic_year_id, item.enrollment_type, now]
+        ).map_err(|e| e.to_string())?;
+
+        let history_payload = serde_json::json!({
+            "id": history_id,
+            "school_id": school_id,
+            "enrollment_id": enrollment_id,
+            "student_id": item.student_id,
+            "academic_year_id": target_academic_year_id,
+            "reason": item.enrollment_type,
+            "changed_at": now
+        });
+        tx.execute(
+            "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload)
+             VALUES (?1, ?2, 'enrollment_history', ?3, 'INSERT', ?4)",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), school_id, history_id, history_payload.to_string()],
         ).map_err(|e| e.to_string())?;
     }
 
@@ -3702,8 +3848,8 @@ pub fn create_fee_structure(
 
     let mutation_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT INTO pending_mutations (id, entity_type, entity_id, operation, payload) VALUES (?1, 'fee_structures', ?2, 'INSERT', ?3)",
-        rusqlite::params![mutation_id, id, payload.to_string()]
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, 'fee_structures', ?3, 'INSERT', ?4)",
+        rusqlite::params![mutation_id, school_id, id, payload.to_string()]
     ).unwrap_or(0);
 
     conn.execute(
@@ -3764,11 +3910,11 @@ pub fn delete_fee_structure(
     )
     .map_err(|e| e.to_string())?;
 
-    let payload = serde_json::json!({ "id": id });
+    let payload = serde_json::json!({ "id": id, "school_id": school_id });
     let mutation_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT INTO pending_mutations (id, entity_type, entity_id, operation, payload) VALUES (?1, 'fee_structures', ?2, 'DELETE', ?3)",
-        rusqlite::params![mutation_id, id, payload.to_string()]
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, 'fee_structures', ?3, 'DELETE', ?4)",
+        rusqlite::params![mutation_id, school_id, id, payload.to_string()]
     ).unwrap_or(0);
 
     Ok(())
@@ -3798,6 +3944,7 @@ pub fn update_fee_structure(
     // Create a generic payload to sync the update
     let payload = serde_json::json!({
         "id": id,
+        "school_id": school_id,
         "name": name,
         "amount": amount,
         "due_date": due_date,
@@ -3807,8 +3954,8 @@ pub fn update_fee_structure(
 
     let mutation_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT INTO pending_mutations (id, entity_type, entity_id, operation, payload) VALUES (?1, 'fee_structures', ?2, 'UPDATE', ?3)",
-        rusqlite::params![mutation_id, id, payload.to_string()]
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, 'fee_structures', ?3, 'UPDATE', ?4)",
+        rusqlite::params![mutation_id, school_id, id, payload.to_string()]
     ).unwrap_or(0);
 
     Ok(())
@@ -3999,8 +4146,8 @@ pub fn create_payment(
 
     let mutation_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT INTO pending_mutations (id, entity_type, entity_id, operation, payload) VALUES (?1, 'payments', ?2, 'INSERT', ?3)",
-        rusqlite::params![mutation_id, id, payload.to_string()]
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, 'payments', ?3, 'INSERT', ?4)",
+        rusqlite::params![mutation_id, school_id, id, payload.to_string()]
     ).unwrap_or(0);
 
     conn.execute(
@@ -4259,6 +4406,7 @@ pub fn cancel_payment(
 
     let payload = serde_json::json!({
         "id": id,
+        "school_id": school_id,
         "status": "CANCELLED",
         "cancelled_at": now,
         "cancel_reason": cancel_reason,
@@ -4267,8 +4415,8 @@ pub fn cancel_payment(
 
     let mutation_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT INTO pending_mutations (id, entity_type, entity_id, operation, payload) VALUES (?1, 'payments', ?2, 'UPDATE', ?3)",
-        rusqlite::params![mutation_id, id, payload.to_string()]
+        "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, 'payments', ?3, 'UPDATE', ?4)",
+        rusqlite::params![mutation_id, school_id, id, payload.to_string()]
     ).unwrap_or(0);
 
     conn.execute(
@@ -11542,6 +11690,45 @@ mod auth_tests {
         );
         // Aucune session résiduelle
         assert!(crate::auth_guard::get_authenticated_user(&conn).is_err());
+    }
+
+    #[test]
+    fn test_establish_online_session_handles_email_and_username_collision() {
+        let _guard = crate::auth_guard::lock_test_session();
+        crate::auth_guard::clear_session();
+        let mut conn = setup_test_auth_db();
+
+        // Ajouter l'index unique exact de migration 23 si absent du setup minimal
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username COLLATE NOCASE)",
+            [],
+        );
+        conn.execute(
+            "INSERT INTO users (id, email, username, status) VALUES ('legacy-dir-uuid', 'dir@csl.tg', 'dir@csl.tg', 'ACTIVE')",
+            [],
+        )
+        .unwrap();
+
+        let auth = crate::auth_guard::CloudAuthUser {
+            id: "supabase-dir-uuid-2".to_string(),
+            email: Some("dir@csl.tg".to_string()),
+        };
+        let cloud_roles = vec![crate::auth_guard::CloudUserRole {
+            school_id: Some("school-1".to_string()),
+            role_name: "DIRECTION".to_string(),
+        }];
+
+        let result = establish_online_session_conn(
+            &mut conn,
+            &auth,
+            &cloud_roles,
+            Some("school-1"),
+            "token-dir",
+        );
+        assert!(result.is_ok(), "Une collision email/username locale active doit être réassociée proprement: {:?}", result);
+        let sess = crate::auth_guard::get_authenticated_user(&conn).unwrap();
+        assert_eq!(sess.user_id, "supabase-dir-uuid-2");
+        assert!(sess.roles.iter().any(|r| r == "DIRECTION"));
     }
 
     /// Vérifie l'isolation multi-tenant pour les élèves et le personnel par identifiant :

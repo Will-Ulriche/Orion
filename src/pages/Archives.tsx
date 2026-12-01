@@ -273,7 +273,7 @@ export default function Archives() {
     return () => clearTimeout(timer);
   }, []);
 
-  // Réinitialiser le cache et recharger immédiatement si le nom ou les réglages changent
+  // Réinitialiser le cache et recharger immédiatement si le nom, les réglages ou la sync changent
   useEffect(() => {
     const handleSettingsUpdated = () => {
       archivesCache.clear();
@@ -281,9 +281,13 @@ export default function Archives() {
     };
     window.addEventListener('orion:school-settings-updated', handleSettingsUpdated);
     window.addEventListener('orion:school-changed', handleSettingsUpdated);
+    window.addEventListener('orion:sync-completed', handleSettingsUpdated);
+    window.addEventListener('orion:license-validated', handleSettingsUpdated);
     return () => {
       window.removeEventListener('orion:school-settings-updated', handleSettingsUpdated);
       window.removeEventListener('orion:school-changed', handleSettingsUpdated);
+      window.removeEventListener('orion:sync-completed', handleSettingsUpdated);
+      window.removeEventListener('orion:license-validated', handleSettingsUpdated);
     };
   }, []);
 

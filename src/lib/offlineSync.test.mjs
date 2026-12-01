@@ -189,3 +189,57 @@ test('Moteur Offline-First : Assure l idempotence des opérations et la préserv
   );
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. DIRECTION DASHBOARD, CONTEXTES ET CENTRE DE SYNCHRONISATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+const yearContextSource = readSource('src/contexts/YearContext.tsx');
+const licenseGuardSource = readSource('src/components/LicenseGuard.tsx');
+const syncCenterSource = readSource('src/pages/SyncCenter.tsx');
+const dashboardSource = readSource('src/pages/Dashboard.tsx');
+
+test('Synchronisation Direction : YearContext attend rolesLoaded et écoute licence + sync', () => {
+  assert.match(yearContextSource, /rolesLoaded/);
+  assert.ok(
+    yearContextSource.includes("orion:license-validated"),
+    "YearContext doit rafraîchir les années dès que la licence est validée"
+  );
+  assert.ok(
+    yearContextSource.includes("orion:sync-completed"),
+    "YearContext doit rafraîchir les années après une synchronisation"
+  );
+  assert.ok(
+    licenseGuardSource.includes("orion:license-validated"),
+    "LicenseGuard doit notifier orion:license-validated lors de l'activation/validation"
+  );
+});
+
+test('Synchronisation Direction : Dashboard utilise les compteurs réels de SyncStatus et se rafraîchit', () => {
+  assert.ok(dashboardSource.includes('pending_count'));
+  assert.ok(dashboardSource.includes('failed_count'));
+  assert.ok(dashboardSource.includes('inbox_pending'));
+  assert.ok(dashboardSource.includes('orion:sync-completed'));
+});
+
+test('Centre de Synchronisation : Ne déclare jamais de succès s il reste des échecs et gère retry ciblé', () => {
+  assert.ok(syncCenterSource.includes('retry_single_mutation'));
+  assert.ok(syncCenterSource.includes('result.failed_count > 0'));
+  assert.ok(syncCenterSource.includes('result.inbox_pending > 0'));
+  assert.ok(
+    authContextSource.includes('syncInFlightRef'),
+    "AuthContext doit coalescer les déclenchements de sync concurrents via syncInFlightRef"
+  );
+});
+
+test('Outbox Backend : fee_structures et payments enregistrent school_id dans pending_mutations', () => {
+  assert.ok(commandsRustSource.includes('pub fn retry_single_mutation('));
+  assert.ok(
+    commandsRustSource.includes("INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, 'fee_structures'"),
+    "fee_structures doit renseigner school_id dans pending_mutations"
+  );
+  assert.ok(
+    commandsRustSource.includes("INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload) VALUES (?1, ?2, 'payments'"),
+    "payments doit renseigner school_id dans pending_mutations"
+  );
+});
+

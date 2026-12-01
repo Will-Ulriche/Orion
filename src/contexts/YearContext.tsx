@@ -28,21 +28,26 @@ export const YearProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [years, setYears] = useState<AcademicYear[]>([]);
   const [selectedYear, setSelectedYear] = useState<AcademicYear | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const { session, schoolId, initialSyncDone, isSyncing } = useAuth();
+  const { session, schoolId, rolesLoaded, initialSyncDone, isSyncing } = useAuth();
   const pollCountRef = useRef(0);
 
   const refreshYears = useCallback(async () => {
-    if (!session?.user?.id || !schoolId) return;
+    if (!session?.user?.id || !schoolId) {
+      setYears([]);
+      setSelectedYear(null);
+      return;
+    }
+    if (!rolesLoaded) return;
 
     setIsLoading(true);
     try {
       const data: AcademicYear[] = await invoke('get_academic_years', { schoolId });
       setYears(data);
 
-      // Si aucune année n'est sélectionnée (ou si l'année sélectionnée a été supprimée),
-      // on sélectionne l'année ACTIVE (is_current = true) en priorité, puis status = ACTIVE, puis la première disponible
+      // Si aucune année n'est sélectionnée (ou si l'année sélectionnée n'appartient pas à l'école courante),
+      // on sélectionne l'année is_current = true en priorité, puis status = ACTIVE, puis la première disponible
       setSelectedYear(prev => {
-        if (prev && data.some(y => y.id === prev.id)) return prev;
+        if (prev && prev.school_id === schoolId && data.some(y => y.id === prev.id)) return prev;
         return data.find(y => y.is_current) || data.find(y => y.status === 'ACTIVE') || data[0] || null;
       });
     } catch (error) {
@@ -50,22 +55,24 @@ export const YearProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       setIsLoading(false);
     }
-  }, [session?.user?.id, schoolId]);
+  }, [session?.user?.id, schoolId, rolesLoaded]);
 
-  // Chargement initial ou changement de session / établissement / fin de synchronisation
+  // Chargement initial ou changement de session / établissement / rôles / fin de synchronisation
   useEffect(() => {
     refreshYears();
   }, [refreshYears, initialSyncDone]);
 
-  // Écoute des événements de synchronisation et de changement d'établissement
+  // Écoute des événements de synchronisation, validation de licence et changement d'établissement
   useEffect(() => {
     const handler = () => {
       refreshYears();
     };
     window.addEventListener('orion:sync-completed', handler);
+    window.addEventListener('orion:license-validated', handler);
     window.addEventListener(SCHOOL_CHANGED_EVENT, handler);
     return () => {
       window.removeEventListener('orion:sync-completed', handler);
+      window.removeEventListener('orion:license-validated', handler);
       window.removeEventListener(SCHOOL_CHANGED_EVENT, handler);
     };
   }, [refreshYears]);

@@ -116,12 +116,30 @@ export default function StudentsMigration() {
   const [studentToDelete, setStudentToDelete] = useState<StudentEnrollment | null>(null);
 
   useEffect(() => {
+    if (!schoolId) return;
     if (currentYear) {
       fetchClasses();
       fetchStudents();
     }
     if (plannedYear) fetchTargetClasses();
-  }, [currentYear, plannedYear]);
+  }, [currentYear, plannedYear, schoolId]);
+
+  useEffect(() => {
+    const onRefresh = () => {
+      if (!schoolId) return;
+      if (currentYear) {
+        fetchClasses();
+        fetchStudents();
+      }
+      if (plannedYear) fetchTargetClasses();
+    };
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, [currentYear, plannedYear, schoolId]);
 
   const fetchClasses = async () => {
     try {

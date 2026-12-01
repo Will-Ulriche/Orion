@@ -1238,21 +1238,30 @@ export default function Personnel() {
   const toastTimer = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!schoolId) return;
-    invoke<any>('get_school_settings', { schoolId })
-      .then(s => {
-        if (s) {
-          setSchoolSettings({
-            name: s.name,
-            short_name: s.short_name,
-            ministry_name: s.ministry_name,
-            city: s.city,
-            country: s.country,
-            head_title: s.head_title,
-          });
-        }
-      })
-      .catch(console.error);
+    const fetchSchool = () => {
+      if (!schoolId) return;
+      invoke<any>('get_school_settings', { schoolId })
+        .then(s => {
+          if (s) {
+            setSchoolSettings({
+              name: s.name,
+              short_name: s.short_name,
+              ministry_name: s.ministry_name,
+              city: s.city,
+              country: s.country,
+              head_title: s.head_title,
+            });
+          }
+        })
+        .catch(console.error);
+    };
+    fetchSchool();
+    window.addEventListener('orion:sync-completed', fetchSchool);
+    window.addEventListener('orion:license-validated', fetchSchool);
+    return () => {
+      window.removeEventListener('orion:sync-completed', fetchSchool);
+      window.removeEventListener('orion:license-validated', fetchSchool);
+    };
   }, [schoolId]);
 
   const showToast = useCallback((type: 'success' | 'error', message: string) => {
@@ -1293,6 +1302,18 @@ export default function Personnel() {
   }, [schoolId, showToast]);
 
   useEffect(() => { loadStaff(); }, [loadStaff]);
+
+  useEffect(() => {
+    const onRefresh = () => {
+      loadStaff();
+    };
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, [loadStaff]);
 
   /**
    * Auto-sync des photos hors-ligne.

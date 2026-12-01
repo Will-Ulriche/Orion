@@ -229,12 +229,16 @@ export default function Finances() {
 
     fetchSettings();
 
-    // Mise à jour automatique quand les paramètres de l'établissement changent
+    // Mise à jour automatique quand les paramètres de l'établissement changent ou après sync
     window.addEventListener('orion:school-settings-updated', fetchSettings);
     window.addEventListener('orion:school-changed', fetchSettings);
+    window.addEventListener('orion:sync-completed', fetchSettings);
+    window.addEventListener('orion:license-validated', fetchSettings);
     return () => {
       window.removeEventListener('orion:school-settings-updated', fetchSettings);
       window.removeEventListener('orion:school-changed', fetchSettings);
+      window.removeEventListener('orion:sync-completed', fetchSettings);
+      window.removeEventListener('orion:license-validated', fetchSettings);
     };
   }, [schoolId]);
 
@@ -247,6 +251,19 @@ export default function Finances() {
   useEffect(() => {
     if (activeTab === 'dashboard') loadDashboard();
   }, [activeTab, loadDashboard]);
+
+  useEffect(() => {
+    const onRefresh = () => {
+      loadAll();
+      loadDashboard();
+    };
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, [loadAll, loadDashboard]);
 
   const notify = (msg: string) => {
     setSuccess(msg);

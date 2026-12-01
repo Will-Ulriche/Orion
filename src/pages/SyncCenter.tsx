@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { getCurrentSchoolId } from '../contexts/AuthContext';
+import { getCurrentSchoolId, useAuth } from '../contexts/AuthContext';
 import {
   RefreshCw, Wifi, WifiOff, Clock, AlertTriangle,
   CheckCircle2, XCircle, Inbox, Send, ChevronDown, ChevronUp,
@@ -106,16 +106,21 @@ function MetricCard({
 // ──────────────────────────────────────────────
 
 export default function SyncCenter() {
+  const { roles, isSyncing: authSyncing } = useAuth();
+  const isSuperAdmin = roles.includes('SUPER_ADMIN');
   const [status, setStatus]           = useState<SyncStatus | null>(null);
   const [mutations, setMutations]     = useState<PendingMutation[]>([]);
   const [conflicts, setConflicts]     = useState<SyncConflict[]>([]);
   const [syncing, setSyncing]         = useState(false);
+  const [retryingId, setRetryingId]   = useState<string | null>(null);
   const [error, setError]             = useState<string | null>(null);
   const [showMutations, setShowMutations]   = useState(false);
   const [showConflicts, setShowConflicts]   = useState(false);
   const [resolvingId, setResolvingId]       = useState<string | null>(null);
   const [purgingConflicts, setPurgingConflicts] = useState(false);
   const [notice, setNotice]                 = useState<string | null>(null);
+
+  const isBusy = syncing || authSyncing || status?.engine_status === 'SYNCING';
 
   // ── Chargement initial et refresh périodique ──
 
@@ -129,6 +134,9 @@ export default function SyncCenter() {
       } else {
         setConflicts([]);
       }
+      if (s.last_error) {
+        setError(s.last_error);
+      }
     } catch (err: unknown) {
       console.error('Impossible de charger le statut sync:', err);
     }
@@ -140,25 +148,39 @@ export default function SyncCenter() {
       setMutations(m);
       // Les échecs restaient invisibles tant que l'utilisateur n'ouvrait pas
       // l'accordéon : on l'ouvre automatiquement pour ne rien cacher.
-      if (m.some(x => x.status === 'FAILED') && !showMutations) {
+      if (m.some(x => x.status === 'FAILED')) {
         setShowMutations(true);
       }
     } catch (err: unknown) {
       console.error('Impossible de charger les mutations:', err);
     }
-  }, [showMutations]);
+  }, []);
 
   useEffect(() => {
-    loadStatus();
-    const interval = setInterval(loadStatus, 15_000); // Rafraîchir toutes les 15s
-    return () => clearInterval(interval);
-  }, [loadStatus]);
+    Promise.all([loadStatus(), loadMutations()]);
+    const interval = setInterval(() => {
+      Promise.all([loadStatus(), loadMutations()]);
+    }, 15_000); // Rafraîchir statut et mutations toutes les 15s
+    const onSyncEvent = () => {
+      Promise.all([loadStatus(), loadMutations()]);
+    };
+    window.addEventListener('orion:sync-completed', onSyncEvent);
+    window.addEventListener('orion:school-changed', onSyncEvent);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('orion:sync-completed', onSyncEvent);
+      window.removeEventListener('orion:school-changed', onSyncEvent);
+    };
+  }, [loadStatus, loadMutations]);
 
   // ── Synchronisation manuelle ──
 
   // Le message de succès est passé en paramètre plutôt que défini après coup :
   // sinon un échec survenu pendant le cycle se ferait écraser par la confirmation.
   const runSync = useCallback(async (successMessage?: string) => {
+    if (syncing || authSyncing || status?.engine_status === 'SYNCING') {
+      return;
+    }
     setSyncing(true);
     setError(null);
     setNotice(null);
@@ -167,6 +189,14 @@ export default function SyncCenter() {
       setStatus(result);
       if (result.last_error) {
         setError(result.last_error);
+      } else if (result.engine_status === 'OFFLINE') {
+        setError('Connexion indisponible : la synchronisation n\'a pas pu aboutir.');
+      } else if (result.failed_count > 0) {
+        setError(`${result.failed_count} mutation(s) restée(s) en échec.`);
+      } else if (result.inbox_pending > 0) {
+        setError(`${result.inbox_pending} changement(s) reçus restent en attente d'application locale.`);
+      } else if (result.engine_status === 'SYNCING') {
+        setNotice('Un cycle de synchronisation est déjà en cours.');
       } else {
         setNotice(successMessage ?? 'Synchronisation terminée.');
       }
@@ -179,7 +209,7 @@ export default function SyncCenter() {
       setSyncing(false);
       await Promise.all([loadStatus(), loadMutations()]);
     }
-  }, [loadStatus, loadMutations]);
+  }, [syncing, authSyncing, status?.engine_status, loadStatus, loadMutations]);
 
   // Enveloppe indispensable : sans elle, l'événement clic serait transmis
   // comme message de succès.
@@ -200,6 +230,26 @@ export default function SyncCenter() {
     await runSync(
       requeued > 0 ? `${requeued} mutation(s) remise(s) en file.` : undefined
     );
+  };
+
+  const handleRetrySingle = async (mutation: PendingMutation) => {
+    setError(null);
+    setRetryingId(mutation.id);
+    try {
+      const requeued = await invoke<boolean>('retry_single_mutation', {
+        mutationId: mutation.id,
+        schoolId: mutation.school_id ?? getCurrentSchoolId(),
+      });
+      if (requeued) {
+        await runSync('Mutation ciblée remise en file et traitée.');
+      } else {
+        await Promise.all([loadStatus(), loadMutations()]);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRetryingId(null);
+    }
   };
 
   // Rattrapage complet : remet tout l'état local dans l'outbox, y compris les
@@ -305,7 +355,7 @@ export default function SyncCenter() {
           {status && status.failed_count > 0 && (
             <button
               onClick={handleRetry}
-              disabled={syncing}
+              disabled={isBusy}
               className="flex items-center gap-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors"
             >
               <RotateCcw size={16} />
@@ -314,29 +364,31 @@ export default function SyncCenter() {
           )}
           <button
             onClick={handleFullResync}
-            disabled={syncing}
+            disabled={isBusy}
             title="Remettre tout l'état local dans la file d'attente"
             className="flex items-center gap-2 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-60 text-slate-700 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors"
           >
             <Database size={16} />
             Resynchroniser tout
           </button>
-          <button
-            onClick={handlePurge}
-            disabled={syncing}
-            title="Supprimer les mutations invalides (entity_type non synchronisable)"
-            className="flex items-center gap-2 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-60 text-red-600 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors"
-          >
-            <XCircle size={16} />
-            Purger invalides
-          </button>
+          {isSuperAdmin && (
+            <button
+              onClick={handlePurge}
+              disabled={isBusy}
+              title="Supprimer les mutations invalides (entity_type non synchronisable)"
+              className="flex items-center gap-2 bg-white border border-red-200 hover:bg-red-50 disabled:opacity-60 text-red-600 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors"
+            >
+              <XCircle size={16} />
+              Purger invalides
+            </button>
+          )}
           <button
             onClick={handleSync}
-            disabled={syncing}
+            disabled={isBusy}
             className="flex items-center gap-2 bg-[#4f46e5] hover:bg-[#4338ca] disabled:opacity-60 text-white px-5 py-2.5 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-[#4f46e5]/25"
           >
-            <RefreshCw size={16} className={syncing ? 'animate-spin' : ''} />
-            {syncing ? 'Synchronisation…' : 'Synchroniser'}
+            <RefreshCw size={16} className={isBusy ? 'animate-spin' : ''} />
+            {isBusy ? 'Synchronisation…' : 'Synchroniser'}
           </button>
         </div>
       </div>
@@ -351,7 +403,7 @@ export default function SyncCenter() {
           </div>
           <button
             onClick={handleRetry}
-            disabled={syncing}
+            disabled={isBusy}
             className="shrink-0 flex items-center gap-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors"
           >
             <RotateCcw size={13} /> Réessayer
@@ -360,9 +412,16 @@ export default function SyncCenter() {
       )}
 
       {/* Confirmation */}
-      {notice && !error && (
-        <div className="mb-4 flex items-center gap-3 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-xl p-4 text-sm">
-          <CheckCircle2 size={18} className="shrink-0" />
+      {notice && !error && (status?.engine_status !== 'ERROR' && status?.engine_status !== 'OFFLINE' && (status?.failed_count ?? 0) === 0 && (status?.inbox_pending ?? 0) === 0) && (
+        <div className={`mb-4 flex items-center gap-3 rounded-xl p-4 text-sm border ${
+          status?.engine_status === 'SYNCING'
+            ? 'bg-blue-50 border-blue-200 text-blue-700'
+            : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+        }`}>
+          {status?.engine_status === 'SYNCING'
+            ? <RefreshCw size={18} className="shrink-0 animate-spin" />
+            : <CheckCircle2 size={18} className="shrink-0" />
+          }
           <p className="font-medium">{notice}</p>
         </div>
       )}
@@ -545,7 +604,8 @@ export default function SyncCenter() {
                     <th className="text-left px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider">Statut</th>
                     <th className="text-left px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider">Tentatives</th>
                     <th className="text-left px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider">Créée le</th>
-                    <th className="text-left px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider">Erreur</th>
+                    <th className="text-left px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider">Erreur / Blocage</th>
+                    <th className="text-right px-4 py-3 text-[11px] font-bold text-slate-500 uppercase tracking-wider">Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -557,17 +617,37 @@ export default function SyncCenter() {
                       </td>
                       <td className="px-4 py-3"><OperationBadge op={m.operation} /></td>
                       <td className="px-4 py-3">
-                        <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                        <span className={`inline-flex items-center gap-1 text-xs font-bold px-2.5 py-0.5 rounded-full ${
                           m.status === 'PENDING' ? 'bg-blue-100 text-blue-700'
+                          : m.status === 'SYNCING' ? 'bg-indigo-100 text-indigo-700'
                           : m.status === 'FAILED' ? 'bg-red-100 text-red-700'
                           : m.status === 'SYNCED' ? 'bg-emerald-100 text-emerald-700'
                           : 'bg-slate-100 text-slate-600'
-                        }`}>{m.status}</span>
+                        }`}>
+                          {m.status === 'SYNCING' && <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 animate-pulse" />}
+                          {m.status === 'PENDING' ? 'En attente (PENDING)'
+                            : m.status === 'SYNCING' ? 'En cours (SYNCING)'
+                            : m.status === 'FAILED' ? 'Échec (FAILED)'
+                            : m.status}
+                        </span>
                       </td>
                       <td className="px-4 py-3 text-slate-500">{m.attempt_count}/5</td>
                       <td className="px-4 py-3 text-slate-500 text-xs">{formatDate(m.created_at)}</td>
-                      <td className="px-4 py-3 text-red-500 text-xs max-w-[200px] truncate" title={m.last_error ?? ''}>
+                      <td className="px-4 py-3 text-red-600 text-xs max-w-[340px] whitespace-normal break-words" title={m.last_error ?? ''}>
                         {m.last_error ?? '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {(m.status === 'FAILED' || m.status === 'PENDING') && (
+                          <button
+                            onClick={() => handleRetrySingle(m)}
+                            disabled={isBusy || retryingId === m.id}
+                            title="Rejouer uniquement cette mutation"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 text-xs font-semibold transition-colors disabled:opacity-50"
+                          >
+                            <RotateCcw size={12} className={retryingId === m.id ? 'animate-spin' : ''} />
+                            Rejouer
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}

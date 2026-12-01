@@ -70,6 +70,17 @@ export default function RecapNotes() {
 
   const [selClass, setSelClass] = useState('');
   const [selPeriod, setSelPeriod] = useState('');
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  useEffect(() => {
+    const onRefresh = () => setRefreshNonce(n => n + 1);
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, []);
 
   // Résolution de la fiche professeur (restriction aux classes/matières attribuées)
   useEffect(() => {
@@ -100,14 +111,14 @@ export default function RecapNotes() {
         setClasses(c);
       }
     }).catch((e: any) => setError(String(e)));
-  }, [schoolId, yearId, isTeacherOnly, staffId, scopeReady]);
+  }, [schoolId, yearId, isTeacherOnly, staffId, scopeReady, refreshNonce]);
 
   // Périodes de la classe sélectionnée
   useEffect(() => {
     if (!selClass || !yearId) { setPeriods([]); return; }
     invoke<GradingPeriod[]>('get_grading_periods', { schoolId, academicYearId: yearId, classId: selClass })
       .then(setPeriods);
-  }, [selClass, schoolId, yearId]);
+  }, [selClass, schoolId, yearId, refreshNonce]);
 
   // Récap des notes
   useEffect(() => {
@@ -121,7 +132,7 @@ export default function RecapNotes() {
       .then(setRecap)
       .catch((e: any) => setError(String(e)))
       .finally(() => setLoading(false));
-  }, [selClass, selPeriod, schoolId, yearId, isTeacherOnly, staffId]);
+  }, [selClass, selPeriod, schoolId, yearId, isTeacherOnly, staffId, refreshNonce]);
 
   const selectedClassName = classes.find(c => c.id === selClass)?.name ?? '';
   const selectedPeriodName = periods.find(p => p.id === selPeriod)?.name ?? '';

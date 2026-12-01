@@ -54,19 +54,38 @@ pub fn current_sync_school_id() -> Option<String> {
 }
 
 pub fn resolve_sync_school_id(db_path: &PathBuf) -> Option<String> {
-    if let Some(sid) = current_sync_school_id() {
-        return Some(sid);
-    }
-    if let Ok(guard) = crate::auth_guard::CURRENT_SESSION.lock() {
-        if let Some(ref s) = *guard {
-            if !s.school_id.is_empty() && s.school_id != "school-main" {
-                return Some(s.school_id.clone());
+    #[cfg(not(test))]
+    {
+        let db_opt = Connection::open(db_path).ok();
+        let school_exists = |sid: &str| -> bool {
+            db_opt
+                .as_ref()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT 1 FROM schools WHERE id = ?1",
+                        rusqlite::params![sid],
+                        |_| Ok(()),
+                    )
+                    .ok()
+                })
+                .is_some()
+        };
+        if let Some(sid) = current_sync_school_id() {
+            if school_exists(&sid) {
+                return Some(sid);
+            }
+        }
+        if let Ok(guard) = crate::auth_guard::CURRENT_SESSION.lock() {
+            if let Some(ref s) = *guard {
+                if !s.school_id.is_empty() && s.school_id != "school-main" && school_exists(&s.school_id) {
+                    return Some(s.school_id.clone());
+                }
             }
         }
     }
     if let Ok(conn) = Connection::open(db_path) {
         if let Ok(sid) = conn.query_row(
-            "SELECT id FROM schools WHERE id != 'school-main' ORDER BY created_at DESC LIMIT 1",
+            "SELECT id FROM schools WHERE id != 'school-main' ORDER BY created_at DESC, rowid DESC LIMIT 1",
             [],
             |row| row.get::<_, String>(0),
         ) {
@@ -84,6 +103,7 @@ const SYNC_STATE_ID: &str = "local-device";
 
 /// Tables parentes dont l'insertion doit précéder celle des enfants,
 /// sinon PostgreSQL rejette l'enfant sur une violation de clé étrangère.
+#[allow(dead_code)]
 pub(crate) const DEPENDENCY_ORDER: [(&str, u8); 26] = [
     ("schools", 0),
     ("sections", 1),
@@ -391,6 +411,49 @@ async fn check_connectivity(client: &Client, supabase_url: &str, supabase_key: &
 // Traitement par lot de 20 pour éviter les timeouts
 // ──────────────────────────────────────────────
 
+fn format_http_error(status: u16, body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        let msg = v
+            .get("message")
+            .or_else(|| v.get("error"))
+            .or_else(|| v.get("error_description"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let details = v.get("details").and_then(|x| x.as_str()).unwrap_or("");
+        let hint = v.get("hint").and_then(|x| x.as_str()).unwrap_or("");
+        let mut parts = Vec::new();
+        if !msg.is_empty() {
+            parts.push(msg.to_string());
+        }
+        if !details.is_empty() {
+            parts.push(details.to_string());
+        }
+        if !hint.is_empty() {
+            parts.push(format!("Indice : {}", hint));
+        }
+        if !parts.is_empty() {
+            return format!("HTTP {} : {}", status, parts.join(" — "));
+        }
+    }
+    let clean = body.trim();
+    if clean.is_empty() {
+        format!("HTTP {}", status)
+    } else if clean.len() > 300 {
+        format!("HTTP {} : {}…", status, clean.chars().take(300).collect::<String>())
+    } else {
+        format!("HTTP {} : {}", status, clean)
+    }
+}
+
+fn recover_stale_syncing_mutations(db_path: &PathBuf) {
+    if let Ok(db) = Connection::open(db_path) {
+        let _ = db.execute(
+            "UPDATE pending_mutations SET status = 'PENDING' WHERE status = 'SYNCING'",
+            [],
+        );
+    }
+}
+
 async fn process_outbox(
     db_path: &PathBuf,
     client: &Client,
@@ -398,194 +461,254 @@ async fn process_outbox(
     supabase_anon_key: &str,
     bearer_token: &str,
 ) -> Result<(), String> {
-    let mutations = load_pending_mutations(db_path)?;
+    recover_stale_syncing_mutations(db_path);
 
-    if mutations.is_empty() {
-        println!("[Outbox] Aucune mutation à envoyer.");
-        return Ok(());
-    }
+    let mut deferred_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut total_processed = 0usize;
 
-    println!("[Outbox] {} mutation(s) à traiter.", mutations.len());
+    loop {
+        let mutations = load_pending_mutations(db_path)?
+            .into_iter()
+            .filter(|(id, _, _, _, _, _)| !deferred_ids.contains(id))
+            .collect::<Vec<_>>();
 
-    for (id, entity_type, operation, payload_str, attempt_count, school_id) in mutations {
-        // Limiter les tentatives : après 5 échecs, on passe en FAILED définitif
-        if attempt_count >= 5 {
-            mark_mutation(
-                db_path,
-                &id,
-                "FAILED",
-                Some("Trop de tentatives. Intervention requise."),
-            );
-            continue;
+        if mutations.is_empty() {
+            if total_processed == 0 && deferred_ids.is_empty() {
+                println!("[Outbox] Aucune mutation à envoyer.");
+            }
+            break;
         }
 
-        // Ne pas envoyer d'enfant tant qu'un parent n'est pas passé : l'erreur
-        // foreign key qui en résulterait serait sans rapport avec la cause réelle.
-        // La détection des parents bloquants est isolée par établissement.
-        let blocked_by = blocking_parents(db_path, &entity_type, school_id.as_deref());
-        if !blocked_by.is_empty() {
-            let reason = format!("En attente du parent : {}", blocked_by.join(", "));
-            mark_mutation_error(db_path, &id, &reason);
-            println!("[Outbox] ⏸ {} ({}) — {}", entity_type, id, reason);
-            continue;
-        }
+        println!("[Outbox] {} mutation(s) à traiter dans ce lot.", mutations.len());
 
-        increment_attempt(db_path, &id);
+        for (id, entity_type, operation, payload_str, attempt_count, school_id_col) in mutations {
+            total_processed += 1;
 
-        let payload: Value = match serde_json::from_str(&payload_str) {
-            Ok(v) => v,
-            Err(e) => {
-                mark_mutation(
+            // Limiter les tentatives : après 5 échecs, on passe en FAILED définitif
+            if attempt_count >= 5 {
+                mark_mutation_exhausted(
                     db_path,
                     &id,
-                    "FAILED",
-                    Some(&format!("JSON invalide : {}", e)),
+                    "Nombre maximal de tentatives atteint (5/5). Intervention requise.",
                 );
+                deferred_ids.insert(id);
                 continue;
             }
-        };
 
-        let endpoint = format!("{}/rest/v1/{}", supabase_url, entity_type);
+            let payload: Value = match serde_json::from_str(&payload_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    mark_mutation(
+                        db_path,
+                        &id,
+                        "FAILED",
+                        Some(&format!("JSON invalide : {}", e)),
+                    );
+                    deferred_ids.insert(id);
+                    continue;
+                }
+            };
 
-        let headers = |b: reqwest::RequestBuilder| {
-            // apikey : clé anon publique (identificateur du projet Supabase).
-            // Authorization : JWT utilisateur → RLS s'applique avec son identité réelle.
-            b.header("apikey", supabase_anon_key)
-                .header("Authorization", format!("Bearer {}", bearer_token))
-                .header("Content-Type", "application/json")
-                .header("Prefer", "return=minimal")
-                // En-tête d'idempotence : permet au serveur d'ignorer un doublon
-                .header("X-Mutation-Id", &id)
-        };
+            // Résoudre le school_id même pour les anciennes mutations sans colonne renseignée
+            let effective_school_id = school_id_col
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    payload
+                        .get("school_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
 
-        let is_write = operation == "INSERT" || operation == "UPSERT" || operation == "UPDATE";
-        let record_id = payload
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-
-        let res = match operation.as_str() {
-            "INSERT" | "UPSERT" => {
-                headers(
-                    client
-                        .post(format!("{}?on_conflict=id", endpoint))
-                        .json(&payload),
-                )
-                .send()
-                .await
+            // Ne pas envoyer d'enfant tant qu'un parent réel n'est pas passé : l'erreur
+            // foreign key qui en résulterait serait sans rapport avec la cause réelle.
+            // La détection des parents bloquants est ciblée par dépendances réelles et par école.
+            let blocked_by = blocking_parents(db_path, &entity_type, effective_school_id.as_deref());
+            if !blocked_by.is_empty() {
+                let reason = format!("En attente du parent : {}", blocked_by.join(", "));
+                mark_mutation_error(db_path, &id, &reason);
+                println!("[Outbox] ⏸ {} ({}) — {}", entity_type, id, reason);
+                deferred_ids.insert(id);
+                continue;
             }
-            "UPDATE" => match &record_id {
-                Some(rid) => {
+
+            let next_attempt = attempt_count + 1;
+            increment_attempt(db_path, &id);
+
+            let endpoint = format!("{}/rest/v1/{}", supabase_url, entity_type);
+
+            let headers = |b: reqwest::RequestBuilder| {
+                // apikey : clé anon publique (identificateur du projet Supabase).
+                // Authorization : JWT utilisateur → RLS s'applique avec son identité réelle.
+                b.header("apikey", supabase_anon_key)
+                    .header("Authorization", format!("Bearer {}", bearer_token))
+                    .header("Content-Type", "application/json")
+                    .header("Prefer", "return=minimal")
+                    // En-tête d'idempotence : permet au serveur d'ignorer un doublon
+                    .header("X-Mutation-Id", &id)
+            };
+
+            let is_write = operation == "INSERT" || operation == "UPSERT" || operation == "UPDATE";
+            let record_id = payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+
+            let res = match operation.as_str() {
+                "INSERT" | "UPSERT" => {
                     headers(
+                        client
+                            .post(format!("{}?on_conflict=id", endpoint))
+                            .json(&payload),
+                    )
+                    .send()
+                    .await
+                }
+                "UPDATE" => match &record_id {
+                    Some(rid) => {
+                        headers(
+                            client
+                                .patch(format!("{}?id=eq.{}", endpoint, rid))
+                                .json(&payload),
+                        )
+                        .send()
+                        .await
+                    }
+                    None => {
+                        mark_mutation(db_path, &id, "FAILED", Some("UPDATE sans champ 'id'"));
+                        deferred_ids.insert(id);
+                        continue;
+                    }
+                },
+                "DELETE" => match &record_id {
+                    Some(rid) => {
+                        headers(client.delete(format!("{}?id=eq.{}", endpoint, rid)))
+                            .send()
+                            .await
+                    }
+                    None => {
+                        mark_mutation(db_path, &id, "FAILED", Some("DELETE sans champ 'id'"));
+                        deferred_ids.insert(id);
+                        continue;
+                    }
+                },
+                _ => {
+                    mark_mutation(db_path, &id, "FAILED", Some("Opération inconnue"));
+                    deferred_ids.insert(id);
+                    continue;
+                }
+            };
+
+            let mut res = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    // Indisponibilité réseau : ne pas consommer de tentative.
+                    decrement_attempt(db_path, &id);
+                    let err_msg = format!("Erreur réseau : {}", e);
+                    mark_mutation_error(db_path, &id, &err_msg);
+                    eprintln!("[Outbox] Erreur réseau : {}", e);
+                    return Err(err_msg);
+                }
+            };
+
+            // Repli d'idempotence : PostgREST n'honore pas `on_conflict` selon la
+            // version déployée, et un rejeu d'une création déjà appliquée répond
+            // alors 409 (doublon de clé primaire). On repasse en PATCH ciblé, ce
+            // qui est correct sur toutes les versions.
+            if res.status().as_u16() == 409 && is_write {
+                if let Some(rid) = &record_id {
+                    eprintln!(
+                        "[Outbox] Doublon {} {} — bascule en mise à jour.",
+                        entity_type, rid
+                    );
+                    res = match headers(
                         client
                             .patch(format!("{}?id=eq.{}", endpoint, rid))
                             .json(&payload),
                     )
                     .send()
                     .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            decrement_attempt(db_path, &id);
+                            let err_msg = format!("Erreur réseau (repli PATCH) : {}", e);
+                            mark_mutation_error(db_path, &id, &err_msg);
+                            eprintln!("[Outbox] {}", err_msg);
+                            return Err(err_msg);
+                        }
+                    };
                 }
-                None => {
-                    mark_mutation(db_path, &id, "FAILED", Some("UPDATE sans champ 'id'"));
-                    continue;
-                }
-            },
-            "DELETE" => match &record_id {
-                Some(rid) => {
-                    headers(client.delete(format!("{}?id=eq.{}", endpoint, rid)))
-                        .send()
-                        .await
-                }
-                None => {
-                    mark_mutation(db_path, &id, "FAILED", Some("DELETE sans champ 'id'"));
-                    continue;
-                }
-            },
-            _ => {
-                mark_mutation(db_path, &id, "FAILED", Some("Opération inconnue"));
+            }
+
+            // Idempotence : une suppression rejouée sur une ligne déjà absente côté
+            // serveur est un succès (l'état final est celui attendu).
+            if res.status().as_u16() == 404 && operation == "DELETE" {
+                println!(
+                    "[Outbox] ✓ Mutation {} déjà absente côté serveur (DELETE idempotent).",
+                    id
+                );
+                mark_mutation(db_path, &id, "SYNCED", None);
                 continue;
             }
-        };
 
-        let mut res = match res {
-            Ok(r) => r,
-            Err(e) => {
-                // Erreur réseau → on s'arrête immédiatement pour ce cycle
-                eprintln!("[Outbox] Erreur réseau : {}", e);
-                return Err(format!("Erreur réseau : {}", e));
-            }
-        };
-
-        // Repli d'idempotence : PostgREST n'honore pas `on_conflict` selon la
-        // version déployée, et un rejeu d'une création déjà appliquée répond
-        // alors 409 (doublon de clé primaire). On repasse en PATCH ciblé, ce
-        // qui est correct sur toutes les versions.
-        if res.status().as_u16() == 409 && is_write {
-            if let Some(rid) = &record_id {
-                eprintln!(
-                    "[Outbox] Doublon {} {} — bascule en mise à jour.",
-                    entity_type, rid
-                );
-                res = match headers(
-                    client
-                        .patch(format!("{}?id=eq.{}", endpoint, rid))
-                        .json(&payload),
-                )
-                .send()
-                .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("[Outbox] Erreur réseau (repli PATCH) : {}", e);
-                        return Err(format!("Erreur réseau : {}", e));
+            if res.status().is_success() {
+                println!("[Outbox] ✓ Mutation {} synchronisée.", id);
+                mark_mutation(db_path, &id, "SYNCED", None);
+            } else if res.status().is_client_error() {
+                let status = res.status().as_u16();
+                let body = res.text().await.unwrap_or_default();
+                if status == 401 {
+                    // IMPORTANT : Si le JWT a expiré ou n'est plus autorisé (401),
+                    // ce n'est PAS un échec définitif de la mutation.
+                    // On annule l'incrémentation d'attempt_count, la mutation reste
+                    // en PENDING avec son payload et identifiant stables intacts,
+                    // et on interrompt immédiatement le cycle pour attendre le renouvellement du JWT.
+                    decrement_attempt(db_path, &id);
+                    let error = "Session expirée ou non autorisée (401). En attente du renouvellement du jeton utilisateur.".to_string();
+                    eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
+                    mark_mutation_error(db_path, &id, &error);
+                    return Err(error);
+                } else if status == 408 || status == 429 {
+                    let detail = format_http_error(status, &body);
+                    if next_attempt >= 5 {
+                        let error = format!("Échec après 5 tentatives ({})", detail);
+                        eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
+                        mark_mutation(db_path, &id, "FAILED", Some(&error));
+                    } else {
+                        let error = format!(
+                            "Erreur temporaire {} ({}/5) — Nouvelle tentative prévue : {}",
+                            status, next_attempt, detail
+                        );
+                        eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
+                        mark_mutation_error(db_path, &id, &error);
                     }
-                };
-            }
-        }
-
-        // Idempotence : une suppression rejouée sur une ligne déjà absente côté
-        // serveur est un succès (l'état final est celui attendu).
-        if res.status().as_u16() == 404 && operation == "DELETE" {
-            println!(
-                "[Outbox] ✓ Mutation {} déjà absente côté serveur (DELETE idempotent).",
-                id
-            );
-            mark_mutation(db_path, &id, "SYNCED", None);
-            continue;
-        }
-
-        if res.status().is_success() {
-            println!("[Outbox] ✓ Mutation {} synchronisée.", id);
-            mark_mutation(db_path, &id, "SYNCED", None);
-        } else if res.status().is_client_error() {
-            let status = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
-            if status == 401 {
-                // IMPORTANT : Si le JWT a expiré ou n'est plus autorisé (401),
-                // ce n'est PAS un échec définitif de la mutation.
-                // On annule l'incrémentation d'attempt_count, la mutation reste
-                // en PENDING avec son payload et identifiant stables intacts,
-                // et on interrompt immédiatement le cycle pour attendre le renouvellement du JWT.
-                decrement_attempt(db_path, &id);
-                let error = "Session expirée ou non autorisée (401). En attente du renouvellement du jeton utilisateur.".to_string();
-                eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
-                mark_mutation_error(db_path, &id, &error);
-                return Err(error);
-            } else if status == 408 || status == 429 {
-                // Erreur temporaire côté client : on réessaie au cycle suivant.
-                let error = format!("Erreur temporaire {} — Nouvelle tentative prévue.", status);
-                eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
-                mark_mutation_error(db_path, &id, &error);
+                    deferred_ids.insert(id);
+                } else {
+                    let error = format!("Erreur client {}: {}", status, format_http_error(status, &body));
+                    eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
+                    mark_mutation(db_path, &id, "FAILED", Some(&error));
+                    deferred_ids.insert(id);
+                }
             } else {
-                let error = format!("Erreur client {}: {}", status, body);
-                eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
-                mark_mutation(db_path, &id, "FAILED", Some(&error));
+                // Erreur serveur (5xx) → on réessaie jusqu'à 5 tentatives, puis FAILED explicite
+                let status = res.status().as_u16();
+                let body = res.text().await.unwrap_or_default();
+                let detail = format_http_error(status, &body);
+                if next_attempt >= 5 {
+                    let error = format!("Échec serveur après 5 tentatives ({})", detail);
+                    eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
+                    mark_mutation(db_path, &id, "FAILED", Some(&error));
+                } else {
+                    let error = format!(
+                        "Erreur serveur {} ({}/5) — Nouvelle tentative prévue : {}",
+                        status, next_attempt, detail
+                    );
+                    eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
+                    mark_mutation_error(db_path, &id, &error);
+                }
+                deferred_ids.insert(id);
             }
-        } else {
-            // Erreur serveur (5xx) → on réessaie au prochain cycle
-            let status = res.status().as_u16();
-            let error = format!("Erreur serveur {} — Nouvelle tentative prévue.", status);
-            eprintln!("[Outbox] ✗ Mutation {} : {}", id, error);
-            mark_mutation_error(db_path, &id, &error);
         }
     }
 
@@ -600,10 +723,56 @@ async fn process_outbox(
 /// Taille de page pour la synchronisation entrante (PostgREST REST API)
 pub const INBOUND_PAGE_SIZE: usize = 500;
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m_i = i64::from(m);
+    let doy = (153 * (m_i + if m_i > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_http_date_header_to_iso_cursor(header_val: &str) -> Option<String> {
+    // Format RFC 2822 / IMF-fixdate : "Tue, 01 Dec 2026 09:30:00 GMT"
+    let after_comma = header_val.split(',').nth(1)?.trim();
+    let parts: Vec<&str> = after_comma.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let time_parts: Vec<&str> = parts[3].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hour: i64 = time_parts[0].parse().ok()?;
+    let min: i64 = time_parts[1].parse().ok()?;
+    let sec: i64 = time_parts[2].parse().ok()?;
+    let days = days_from_civil(year, month, day);
+    let epoch = days * 86_400 + hour * 3600 + min * 60 + sec;
+    Some(format_iso(epoch - CURSOR_LAG_SECONDS))
+}
+
 /// Récupère les changements distants avec pagination complète par table.
 /// Retourne `Ok(None)` si tout s'est bien passé, `Ok(Some(avertissement))`
 /// si au moins une table a été ignorée pour incompatibilité de schéma,
-/// et `Err` en cas de panne réseau ou serveur (le curseur n'est alors PAS avancé).
+/// et `Err` en cas de panne réseau, serveur ou SQLite (le curseur n'est alors PAS avancé).
 pub(crate) async fn process_inbox(
     db_path: &PathBuf,
     client: &Client,
@@ -614,10 +783,11 @@ pub(crate) async fn process_inbox(
     let last_cursor = load_inbound_cursor(db_path).unwrap_or_default();
 
     // Tables synchronisables et colonne servant de curseur incrémental.
-    // L'ordre suit les dépendances parent-enfant (sections -> levels -> series -> classes).
-    // `enrollment_history` n'a pas de `updated_at` côté Supabase : son
-    // horodatage est `changed_at`.
-    let tables: [(&str, &str); 25] = [
+    // L'ordre suit les dépendances parent-enfant :
+    // schools -> sections -> levels -> series -> academic_years -> classes -> staff -> students -> enrollments -> fee_structures -> payments.
+    // `enrollment_history` n'a pas de `updated_at` côté Supabase : son horodatage est `changed_at`.
+    let tables: [(&str, &str); 26] = [
+        ("schools", "updated_at"),
         ("sections", "updated_at"),
         ("levels", "updated_at"),
         ("series", "updated_at"),
@@ -648,7 +818,8 @@ pub(crate) async fn process_inbox(
     ];
 
     let mut degraded: Vec<String> = Vec::new();
-    let mut storage_ok = true;
+    let mut storage_errors: Vec<String> = Vec::new();
+    let mut server_cursor: Option<String> = None;
 
     for (table, version_col) in &tables {
         let mut offset = 0usize;
@@ -686,6 +857,16 @@ pub(crate) async fn process_inbox(
 
             match res {
                 Ok(response) if response.status().is_success() => {
+                    if let Some(date_hdr) = response
+                        .headers()
+                        .get("date")
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(parsed_cursor) = parse_http_date_header_to_iso_cursor(date_hdr) {
+                            server_cursor = Some(parsed_cursor);
+                        }
+                    }
+
                     let rows = response.json::<Vec<Value>>().await.map_err(|e| {
                         format!(
                             "Erreur décodage JSON pour {} (offset {}) : {}",
@@ -696,8 +877,9 @@ pub(crate) async fn process_inbox(
                     let page_len = rows.len();
                     total_table_records += page_len;
 
-                    if !store_inbox_items(db_path, table, &rows) {
-                        storage_ok = false;
+                    if let Err(err_msg) = store_inbox_items_result(db_path, table, &rows) {
+                        eprintln!("[Inbox] Erreur SQL stockage {} : {}", table, err_msg);
+                        storage_errors.push(format!("{} : {}", table, err_msg));
                     }
 
                     println!(
@@ -757,8 +939,11 @@ pub(crate) async fn process_inbox(
         }
     }
 
-    if !storage_ok {
-        return Err("Erreur stockage sync_inbox : curseur non avancé.".to_string());
+    if !storage_errors.is_empty() {
+        return Err(format!(
+            "Erreur stockage sync_inbox ({}) : curseur non avancé.",
+            storage_errors.join(" ; ")
+        ));
     }
 
     // Appliquer tous les items de l'inbox dans SQLite jusqu'à épuisement
@@ -771,18 +956,18 @@ pub(crate) async fn process_inbox(
     }
 
     // Avancer le curseur de synchronisation SEULEMENT si toutes les pages
-    // et tables nécessaires ont été traitées avec succès.
-    let new_cursor = inbound_cursor();
+    // et tables ont été stockées et appliquées sans aucune erreur.
+    if !degraded.is_empty() {
+        return Ok(Some(format!(
+            "Synchronisation entrante partielle (curseur non avancé) — table(s) ignorée(s) : {}.",
+            degraded.join(", ")
+        )));
+    }
+
+    let new_cursor = server_cursor.unwrap_or_else(inbound_cursor);
     save_inbound_cursor(db_path, &new_cursor);
 
-    if degraded.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(format!(
-            "Synchronisation entrante partielle — table(s) ignorée(s) : {}.",
-            degraded.join(", ")
-        )))
-    }
+    Ok(None)
 }
 
 // ──────────────────────────────────────────────
@@ -798,16 +983,90 @@ fn apply_inbox_items(db_path: &PathBuf) -> usize {
         }
     };
 
+    // Réactiver une fois au début de la passe les items précédemment en FAILED
+    // (ex. parent manquant ou table nouvellement prise en charge). Comme tout item
+    // qui échoue durant cette passe repasse immédiatement en FAILED, la boucle ci-dessous
+    // termine toujours.
+    let _ = db.execute(
+        "UPDATE sync_inbox SET status = 'PENDING', error_message = NULL WHERE status = 'FAILED'",
+        [],
+    );
+
     let mut failed = 0usize;
 
-    // Traiter l'ensemble des items en attente par lots jusqu'à épuisement complet
+    // Traiter l'ensemble des items en attente par lots jusqu'à épuisement complet,
+    // dans l'ordre strict des dépendances parent -> enfant (inverse pour DELETE).
     loop {
         let items: Vec<(String, String, String, String, String, Option<String>)> = {
             let mut stmt = match db.prepare(
                 "SELECT id, entity_type, entity_id, operation, payload, school_id
                  FROM sync_inbox
                  WHERE status = 'PENDING'
-                 ORDER BY received_at ASC
+                 ORDER BY
+                   CASE WHEN operation = 'DELETE' THEN 1 ELSE 0 END ASC,
+                   CASE
+                     WHEN operation = 'DELETE' THEN
+                       -(CASE entity_type
+                           WHEN 'schools' THEN 0
+                           WHEN 'sections' THEN 1
+                           WHEN 'levels' THEN 2
+                           WHEN 'series' THEN 3
+                           WHEN 'academic_years' THEN 1
+                           WHEN 'classes' THEN 4
+                           WHEN 'staff' THEN 4
+                           WHEN 'students' THEN 5
+                           WHEN 'enrollments' THEN 6
+                           WHEN 'enrollment_history' THEN 7
+                           WHEN 'fee_structures' THEN 8
+                           WHEN 'payments' THEN 9
+                           WHEN 'subjects' THEN 8
+                           WHEN 'grade_types' THEN 8
+                           WHEN 'grading_periods' THEN 9
+                           WHEN 'class_subjects' THEN 9
+                           WHEN 'teacher_assignments' THEN 9
+                           WHEN 'grades' THEN 10
+                           WHEN 'library_categories' THEN 11
+                           WHEN 'library_books' THEN 12
+                           WHEN 'library_readers' THEN 12
+                           WHEN 'library_copies' THEN 13
+                           WHEN 'library_loans' THEN 14
+                           WHEN 'library_returns' THEN 15
+                           WHEN 'library_penalties' THEN 15
+                           WHEN 'library_reservations' THEN 15
+                           ELSE 20
+                         END)
+                     ELSE
+                       (CASE entity_type
+                           WHEN 'schools' THEN 0
+                           WHEN 'sections' THEN 1
+                           WHEN 'levels' THEN 2
+                           WHEN 'series' THEN 3
+                           WHEN 'academic_years' THEN 1
+                           WHEN 'classes' THEN 4
+                           WHEN 'staff' THEN 4
+                           WHEN 'students' THEN 5
+                           WHEN 'enrollments' THEN 6
+                           WHEN 'enrollment_history' THEN 7
+                           WHEN 'fee_structures' THEN 8
+                           WHEN 'payments' THEN 9
+                           WHEN 'subjects' THEN 8
+                           WHEN 'grade_types' THEN 8
+                           WHEN 'grading_periods' THEN 9
+                           WHEN 'class_subjects' THEN 9
+                           WHEN 'teacher_assignments' THEN 9
+                           WHEN 'grades' THEN 10
+                           WHEN 'library_categories' THEN 11
+                           WHEN 'library_books' THEN 12
+                           WHEN 'library_readers' THEN 12
+                           WHEN 'library_copies' THEN 13
+                           WHEN 'library_loans' THEN 14
+                           WHEN 'library_returns' THEN 15
+                           WHEN 'library_penalties' THEN 15
+                           WHEN 'library_reservations' THEN 15
+                           ELSE 20
+                         END)
+                   END ASC,
+                   received_at ASC
                  LIMIT 200",
             ) {
                 Ok(s) => s,
@@ -891,15 +1150,18 @@ fn apply_inbox_items(db_path: &PathBuf) -> usize {
                 "DELETE" => {
                     soft_delete_entity(&tx, &entity_type, &entity_id, target_school_id.as_deref())
                 }
-                _ => Ok(()),
+                other => Err(format!("Opération inbox non supportée : {}", other)),
             };
 
             match result {
                 Ok(_) => {
-                    let _ = tx.execute(
-                        "UPDATE sync_inbox SET status = 'APPLIED', applied_at = CURRENT_TIMESTAMP WHERE id = ?1",
+                    if let Err(e) = tx.execute(
+                        "UPDATE sync_inbox SET status = 'APPLIED', error_message = NULL, applied_at = CURRENT_TIMESTAMP WHERE id = ?1",
                         rusqlite::params![inbox_id],
-                    );
+                    ) {
+                        eprintln!("[Inbox] Erreur mise à jour statut APPLIED ({}): {}", inbox_id, e);
+                        failed += 1;
+                    }
                 }
                 Err(e) => {
                     let _ = tx.execute(
@@ -984,6 +1246,68 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
         .ok_or("Champ 'id' manquant dans le payload.")?;
 
     match entity_type {
+        "schools" => {
+            let name = str_field(payload, "name")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Champ 'name' manquant pour school".to_string())?;
+            db.execute(
+                "INSERT INTO schools (
+                    id, name, short_name, logo_url, address, city, country,
+                    phone_primary, phone_secondary, email, website, currency,
+                    timezone, status, created_at, updated_at, stamp_url,
+                    signature_url, ministry_name, head_title, head_name,
+                    slogan, registration_number
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name                = excluded.name,
+                    short_name          = COALESCE(excluded.short_name, schools.short_name),
+                    logo_url            = COALESCE(excluded.logo_url, schools.logo_url),
+                    address             = COALESCE(excluded.address, schools.address),
+                    city                = COALESCE(excluded.city, schools.city),
+                    country             = COALESCE(excluded.country, schools.country),
+                    phone_primary       = COALESCE(excluded.phone_primary, schools.phone_primary),
+                    phone_secondary     = COALESCE(excluded.phone_secondary, schools.phone_secondary),
+                    email               = COALESCE(excluded.email, schools.email),
+                    website             = COALESCE(excluded.website, schools.website),
+                    currency            = COALESCE(excluded.currency, schools.currency),
+                    timezone            = COALESCE(excluded.timezone, schools.timezone),
+                    status              = excluded.status,
+                    updated_at          = excluded.updated_at,
+                    stamp_url           = COALESCE(excluded.stamp_url, schools.stamp_url),
+                    signature_url       = COALESCE(excluded.signature_url, schools.signature_url),
+                    ministry_name       = COALESCE(excluded.ministry_name, schools.ministry_name),
+                    head_title          = COALESCE(excluded.head_title, schools.head_title),
+                    head_name           = COALESCE(excluded.head_name, schools.head_name),
+                    slogan              = COALESCE(excluded.slogan, schools.slogan),
+                    registration_number = COALESCE(excluded.registration_number, schools.registration_number)",
+                rusqlite::params![
+                    id,
+                    name,
+                    str_field(payload, "short_name"),
+                    str_field(payload, "logo_url"),
+                    str_field(payload, "address"),
+                    str_field(payload, "city"),
+                    str_field(payload, "country"),
+                    str_field(payload, "phone_primary"),
+                    str_field(payload, "phone_secondary"),
+                    str_field(payload, "email"),
+                    str_field(payload, "website"),
+                    str_field(payload, "currency"),
+                    str_field(payload, "timezone"),
+                    str_field(payload, "status").unwrap_or_else(|| "ACTIVE".to_string()),
+                    ts_field(payload, "created_at"),
+                    ts_field(payload, "updated_at"),
+                    str_field(payload, "stamp_url"),
+                    str_field(payload, "signature_url"),
+                    str_field(payload, "ministry_name"),
+                    str_field(payload, "head_title"),
+                    str_field(payload, "head_name"),
+                    str_field(payload, "slogan"),
+                    str_field(payload, "registration_number"),
+                ],
+            )
+            .map_err(|e| format!("Erreur upsert schools/{}: {}", id, e))?;
+        }
         "sections" => {
             let school_id = str_field(payload, "school_id")
                 .ok_or_else(|| "Champ 'school_id' manquant pour section".to_string())?;
@@ -1190,46 +1514,140 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
             .map_err(|e| e.to_string())?;
         }
         "academic_years" => {
+            let school_id = str_field(payload, "school_id")
+                .ok_or_else(|| "Champ 'school_id' manquant pour academic_year".to_string())?;
+            let existing_school: Option<String> = db
+                .query_row(
+                    "SELECT school_id FROM academic_years WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(es) = existing_school {
+                if es != school_id {
+                    return Err(format!(
+                        "Isolation école violée : l'année '{}' appartient à l'école '{}' et ne peut être réassignée à '{}'",
+                        id, es, school_id
+                    ));
+                }
+            }
+
+            let status = str_field(payload, "status").unwrap_or_else(|| "PLANNED".to_string());
+            let is_current = int_field(payload, "is_current")
+                .map(|v| v != 0)
+                .unwrap_or(false);
+
+            // Pré-nettoyer les index uniques partiels de SQLite (`idx_single_active_year`,
+            // `idx_single_planned_year`, `idx_single_current_year`) sur les AUTRES années
+            // du même établissement avant l'upsert, sinon un changement d'année active sur
+            // un autre poste bloquerait l'import entrant.
+            if status == "ACTIVE" {
+                db.execute(
+                    "UPDATE academic_years SET status = 'CLOSED', is_current = 0, updated_at = CURRENT_TIMESTAMP
+                     WHERE school_id = ?1 AND id != ?2 AND status = 'ACTIVE'",
+                    rusqlite::params![school_id, id],
+                )
+                .map_err(|e| e.to_string())?;
+            } else if status == "PLANNED" {
+                db.execute(
+                    "UPDATE academic_years SET status = 'CLOSED', updated_at = CURRENT_TIMESTAMP
+                     WHERE school_id = ?1 AND id != ?2 AND status = 'PLANNED'",
+                    rusqlite::params![school_id, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if is_current {
+                db.execute(
+                    "UPDATE academic_years SET is_current = 0, updated_at = CURRENT_TIMESTAMP
+                     WHERE school_id = ?1 AND id != ?2 AND is_current = 1",
+                    rusqlite::params![school_id, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            let created_by = str_field(payload, "created_by").filter(|uid| {
+                db.query_row(
+                    "SELECT 1 FROM users WHERE id = ?1",
+                    rusqlite::params![uid],
+                    |_| Ok(()),
+                )
+                .is_ok()
+            });
+
             db.execute(
-                "INSERT INTO academic_years (id, school_id, name, start_date, end_date, status, is_current, closed_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                "INSERT INTO academic_years (id, school_id, name, start_date, end_date, status, is_current, closed_at, created_by, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
                  ON CONFLICT(id) DO UPDATE SET
                      name       = excluded.name,
                      start_date = excluded.start_date,
                      end_date   = excluded.end_date,
                      status     = excluded.status,
                      is_current = excluded.is_current,
-                     closed_at  = excluded.closed_at",
+                     closed_at  = excluded.closed_at,
+                     updated_at = excluded.updated_at",
                 rusqlite::params![
                     id,
-                    str_field(payload, "school_id"),
-                    str_field(payload, "name"),
+                    school_id,
+                    str_field(payload, "name").unwrap_or_default(),
                     str_field(payload, "start_date"),
                     str_field(payload, "end_date"),
-                    str_field(payload, "status").unwrap_or_else(|| "PLANNED".to_string()),
-                    payload.get("is_current").and_then(|v| v.as_bool()).unwrap_or(false),
+                    status,
+                    is_current,
                     str_field(payload, "closed_at"),
+                    created_by,
+                    ts_field(payload, "created_at"),
+                    ts_field(payload, "updated_at"),
                 ],
-            ).map_err(|e| e.to_string())?;
+            )
+            .map_err(|e| format!("Erreur upsert academic_years/{}: {}", id, e))?;
         }
         "students" => {
+            let school_id = str_field(payload, "school_id")
+                .ok_or_else(|| "Champ 'school_id' manquant pour student".to_string())?;
+            let existing_school: Option<String> = db
+                .query_row(
+                    "SELECT school_id FROM students WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(es) = existing_school {
+                if es != school_id {
+                    return Err(format!(
+                        "Isolation école violée : l'élève '{}' appartient à l'école '{}' et ne peut être réassigné à '{}'",
+                        id, es, school_id
+                    ));
+                }
+            }
+
             db.execute(
                 "INSERT INTO students (
                     id, school_id, first_name, last_name, birth_date, birth_place,
                     gender, photo_url, matricule, address, phone,
-                    parent_name, parent_phone, parent_email, blood_type, medical_notes
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                    parent_name, parent_phone, parent_email, blood_type, medical_notes, created_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
                 ON CONFLICT(id) DO UPDATE SET
-                    first_name = excluded.first_name,
-                    last_name  = excluded.last_name,
-                    birth_date = excluded.birth_date,
-                    address    = excluded.address,
-                    matricule  = excluded.matricule",
+                    first_name    = excluded.first_name,
+                    last_name     = excluded.last_name,
+                    birth_date    = excluded.birth_date,
+                    birth_place   = excluded.birth_place,
+                    gender        = excluded.gender,
+                    photo_url     = excluded.photo_url,
+                    matricule     = excluded.matricule,
+                    address       = excluded.address,
+                    phone         = excluded.phone,
+                    parent_name   = excluded.parent_name,
+                    parent_phone  = excluded.parent_phone,
+                    parent_email  = excluded.parent_email,
+                    blood_type    = excluded.blood_type,
+                    medical_notes = excluded.medical_notes",
                 rusqlite::params![
                     id,
-                    str_field(payload, "school_id"),
-                    str_field(payload, "first_name"),
-                    str_field(payload, "last_name"),
+                    school_id,
+                    str_field(payload, "first_name").unwrap_or_default(),
+                    str_field(payload, "last_name").unwrap_or_default(),
                     str_field(payload, "birth_date"),
                     str_field(payload, "birth_place"),
                     str_field(payload, "gender"),
@@ -1242,57 +1660,119 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                     str_field(payload, "parent_email"),
                     str_field(payload, "blood_type"),
                     str_field(payload, "medical_notes"),
+                    ts_field(payload, "created_at"),
                 ],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Erreur upsert students/{}: {}", id, e))?;
         }
         "enrollments" => {
+            let school_id = str_field(payload, "school_id")
+                .ok_or_else(|| "Champ 'school_id' manquant pour enrollment".to_string())?;
+            let existing_school: Option<String> = db
+                .query_row(
+                    "SELECT school_id FROM enrollments WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(es) = existing_school {
+                if es != school_id {
+                    return Err(format!(
+                        "Isolation école violée : l'inscription '{}' appartient à l'école '{}' et ne peut être réassignée à '{}'",
+                        id, es, school_id
+                    ));
+                }
+            }
+
             db.execute(
-                "INSERT INTO enrollments (id, school_id, academic_year_id, student_id, class_id, enrollment_type, status)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)
+                "INSERT INTO enrollments (
+                    id, school_id, academic_year_id, student_id, class_id,
+                    enrollment_number, enrollment_date, enrollment_type, status,
+                    previous_class_id, created_at, updated_at
+                 )
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                  ON CONFLICT(id) DO UPDATE SET
-                    class_id        = excluded.class_id,
-                    enrollment_type = excluded.enrollment_type,
-                    status          = excluded.status",
+                    academic_year_id  = excluded.academic_year_id,
+                    student_id        = excluded.student_id,
+                    class_id          = excluded.class_id,
+                    enrollment_number = excluded.enrollment_number,
+                    enrollment_date   = excluded.enrollment_date,
+                    enrollment_type   = excluded.enrollment_type,
+                    status            = excluded.status,
+                    previous_class_id = excluded.previous_class_id,
+                    updated_at        = excluded.updated_at",
                 rusqlite::params![
                     id,
-                    str_field(payload, "school_id"),
+                    school_id,
                     str_field(payload, "academic_year_id"),
                     str_field(payload, "student_id"),
                     str_field(payload, "class_id"),
-                    str_field(payload, "enrollment_type"),
-                    str_field(payload, "status"),
+                    str_field(payload, "enrollment_number"),
+                    str_field(payload, "enrollment_date"),
+                    str_field(payload, "enrollment_type").unwrap_or_else(|| "NEW".to_string()),
+                    str_field(payload, "status").unwrap_or_else(|| "ACTIVE".to_string()),
+                    str_field(payload, "previous_class_id"),
+                    ts_field(payload, "created_at"),
+                    ts_field(payload, "updated_at"),
                 ],
-            ).map_err(|e| e.to_string())?;
+            )
+            .map_err(|e| format!("Erreur upsert enrollments/{}: {}", id, e))?;
         }
         "classes" => {
+            let school_id = str_field(payload, "school_id")
+                .ok_or_else(|| "Champ 'school_id' manquant pour class".to_string())?;
+            let existing_school: Option<String> = db
+                .query_row(
+                    "SELECT school_id FROM classes WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(es) = existing_school {
+                if es != school_id {
+                    return Err(format!(
+                        "Isolation école violée : la classe '{}' appartient à l'école '{}' et ne peut être réassignée à '{}'",
+                        id, es, school_id
+                    ));
+                }
+            }
+
             // `max_students` n'existe pas dans le schéma SQLite local :
             // l'inclure faisait échouer tout upsert de classe entrant.
             db.execute(
-                "INSERT INTO classes (id, school_id, academic_year_id, name, level)
-                 VALUES (?1,?2,?3,?4,?5)
+                "INSERT INTO classes (id, school_id, academic_year_id, name, level, level_id, series_id, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(id) DO UPDATE SET
-                    name         = excluded.name,
-                    level        = excluded.level",
+                    academic_year_id = excluded.academic_year_id,
+                    name             = excluded.name,
+                    level            = excluded.level,
+                    level_id         = excluded.level_id,
+                    series_id        = excluded.series_id",
                 rusqlite::params![
                     id,
-                    str_field(payload, "school_id"),
+                    school_id,
                     str_field(payload, "academic_year_id"),
-                    str_field(payload, "name"),
+                    str_field(payload, "name").unwrap_or_default(),
                     str_field(payload, "level"),
+                    str_field(payload, "level_id"),
+                    str_field(payload, "series_id"),
+                    ts_field(payload, "created_at"),
                 ],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Erreur upsert classes/{}: {}", id, e))?;
         }
         "enrollment_history" => {
             db.execute(
                 "INSERT INTO enrollment_history (id, enrollment_id, student_id, academic_year_id,
-                     from_class_id, to_class_id, reason, changed_by)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                     from_class_id, to_class_id, reason, changed_by, changed_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
                  ON CONFLICT(id) DO UPDATE SET
                     from_class_id = excluded.from_class_id,
                     to_class_id   = excluded.to_class_id,
-                    reason        = excluded.reason",
+                    reason        = excluded.reason,
+                    changed_at    = excluded.changed_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "enrollment_id"),
@@ -1300,11 +1780,141 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                     str_field(payload, "academic_year_id"),
                     str_field(payload, "from_class_id"),
                     str_field(payload, "to_class_id"),
-                    str_field(payload, "reason"),
+                    str_field(payload, "reason").unwrap_or_default(),
                     str_field(payload, "changed_by"),
+                    str_field(payload, "changed_at").unwrap_or_else(|| ts_field(payload, "updated_at")),
                 ],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Erreur upsert enrollment_history/{}: {}", id, e))?;
+        }
+        "fee_structures" => {
+            let school_id = str_field(payload, "school_id")
+                .ok_or_else(|| "Champ 'school_id' manquant pour fee_structure".to_string())?;
+            let academic_year_id = str_field(payload, "academic_year_id")
+                .ok_or_else(|| "Champ 'academic_year_id' manquant pour fee_structure".to_string())?;
+            let existing_school: Option<String> = db
+                .query_row(
+                    "SELECT school_id FROM fee_structures WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(es) = existing_school {
+                if es != school_id {
+                    return Err(format!(
+                        "Isolation école violée : le frais '{}' appartient à l'école '{}' et ne peut être réassigné à '{}'",
+                        id, es, school_id
+                    ));
+                }
+            }
+
+            db.execute(
+                "INSERT INTO fee_structures (
+                    id, school_id, academic_year_id, name, amount, fee_type,
+                    applies_to, class_id, level, due_date, is_mandatory,
+                    created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                    academic_year_id = excluded.academic_year_id,
+                    name             = excluded.name,
+                    amount           = excluded.amount,
+                    fee_type         = excluded.fee_type,
+                    applies_to       = excluded.applies_to,
+                    class_id         = excluded.class_id,
+                    level            = excluded.level,
+                    due_date         = excluded.due_date,
+                    is_mandatory     = excluded.is_mandatory,
+                    updated_at       = excluded.updated_at",
+                rusqlite::params![
+                    id,
+                    school_id,
+                    academic_year_id,
+                    str_field(payload, "name").unwrap_or_default(),
+                    int_field(payload, "amount").unwrap_or(0),
+                    str_field(payload, "fee_type").unwrap_or_else(|| "SCOLARITE".to_string()),
+                    str_field(payload, "applies_to").unwrap_or_else(|| "ALL".to_string()),
+                    str_field(payload, "class_id"),
+                    str_field(payload, "level"),
+                    str_field(payload, "due_date"),
+                    int_field(payload, "is_mandatory").unwrap_or(1),
+                    ts_field(payload, "created_at"),
+                    ts_field(payload, "updated_at"),
+                ],
+            )
+            .map_err(|e| format!("Erreur upsert fee_structures/{}: {}", id, e))?;
+        }
+        "payments" => {
+            let school_id = str_field(payload, "school_id")
+                .ok_or_else(|| "Champ 'school_id' manquant pour payment".to_string())?;
+            let academic_year_id = str_field(payload, "academic_year_id")
+                .ok_or_else(|| "Champ 'academic_year_id' manquant pour payment".to_string())?;
+            let enrollment_id = str_field(payload, "enrollment_id")
+                .ok_or_else(|| "Champ 'enrollment_id' manquant pour payment".to_string())?;
+            let student_id = str_field(payload, "student_id")
+                .ok_or_else(|| "Champ 'student_id' manquant pour payment".to_string())?;
+            let existing_school: Option<String> = db
+                .query_row(
+                    "SELECT school_id FROM payments WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(es) = existing_school {
+                if es != school_id {
+                    return Err(format!(
+                        "Isolation école violée : le paiement '{}' appartient à l'école '{}' et ne peut être réassigné à '{}'",
+                        id, es, school_id
+                    ));
+                }
+            }
+
+            db.execute(
+                "INSERT INTO payments (
+                    id, school_id, academic_year_id, enrollment_id, student_id,
+                    fee_structure_id, amount, payment_date, payment_method, reference,
+                    receipt_number, notes, recorded_by, status, cancelled_at,
+                    cancel_reason, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+                 ON CONFLICT(id) DO UPDATE SET
+                    academic_year_id = excluded.academic_year_id,
+                    enrollment_id    = excluded.enrollment_id,
+                    student_id       = excluded.student_id,
+                    fee_structure_id = excluded.fee_structure_id,
+                    amount           = excluded.amount,
+                    payment_date     = excluded.payment_date,
+                    payment_method   = excluded.payment_method,
+                    reference        = excluded.reference,
+                    receipt_number   = excluded.receipt_number,
+                    notes            = excluded.notes,
+                    recorded_by      = excluded.recorded_by,
+                    status           = excluded.status,
+                    cancelled_at     = excluded.cancelled_at,
+                    cancel_reason    = excluded.cancel_reason,
+                    updated_at       = excluded.updated_at",
+                rusqlite::params![
+                    id,
+                    school_id,
+                    academic_year_id,
+                    enrollment_id,
+                    student_id,
+                    str_field(payload, "fee_structure_id"),
+                    int_field(payload, "amount").unwrap_or(0),
+                    str_field(payload, "payment_date").unwrap_or_else(now_iso),
+                    str_field(payload, "payment_method").unwrap_or_else(|| "ESPECES".to_string()),
+                    str_field(payload, "reference"),
+                    str_field(payload, "receipt_number").unwrap_or_default(),
+                    str_field(payload, "notes"),
+                    str_field(payload, "recorded_by").unwrap_or_else(|| "system".to_string()),
+                    str_field(payload, "status").unwrap_or_else(|| "VALID".to_string()),
+                    str_field(payload, "cancelled_at"),
+                    str_field(payload, "cancel_reason"),
+                    ts_field(payload, "created_at"),
+                    ts_field(payload, "updated_at"),
+                ],
+            )
+            .map_err(|e| format!("Erreur upsert payments/{}: {}", id, e))?;
         }
         "library_categories" => {
             db.execute(
@@ -1345,7 +1955,8 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                      pages            = excluded.pages,
                      description      = excluded.description,
                      shelf_location   = excluded.shelf_location,
-                     is_reference     = excluded.is_reference",
+                     is_reference     = excluded.is_reference,
+                     updated_at       = excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1360,7 +1971,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                     int_field(payload, "pages"),
                     str_field(payload, "description"),
                     str_field(payload, "shelf_location"),
-                    bool_field(payload, "is_reference"),
+                    int_field(payload, "is_reference").unwrap_or(0),
                     ts_field(payload, "created_at"),
                     ts_field(payload, "updated_at"),
                 ],
@@ -1509,16 +2120,19 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                      days_late    = excluded.days_late,
                      description  = excluded.description,
                      status       = excluded.status,
-                     paid_at      = excluded.paid_at",
+                     paid_at      = excluded.paid_at,
+                     updated_at   = excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
                     str_field(payload, "reader_id"),
                     str_field(payload, "loan_id"),
-                    str_field(payload, "penalty_type").unwrap_or_else(|| "RETARD".to_string()),
+                    str_field(payload, "penalty_type")
+                        .or_else(|| str_field(payload, "type"))
+                        .unwrap_or_else(|| "RETARD".to_string()),
                     num_field(payload, "amount").unwrap_or(0.0),
                     int_field(payload, "days_late").unwrap_or(0),
-                    str_field(payload, "description"),
+                    str_field(payload, "description").or_else(|| str_field(payload, "notes")),
                     str_field(payload, "status").unwrap_or_else(|| "EN_ATTENTE".to_string()),
                     str_field(payload, "paid_at"),
                     ts_field(payload, "created_at"),
@@ -1541,7 +2155,8 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                      notified_at    = excluded.notified_at,
                      fulfilled_at   = excluded.fulfilled_at,
                      loan_id        = excluded.loan_id,
-                     notes          = excluded.notes",
+                     notes          = excluded.notes,
+                     updated_at     = excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1549,7 +2164,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                     str_field(payload, "reader_id"),
                     ts_field(payload, "reserved_at"),
                     str_field(payload, "available_at"),
-                    str_field(payload, "expires_at"),
+                    str_field(payload, "expires_at").or_else(|| str_field(payload, "expiry_date")),
                     str_field(payload, "status").unwrap_or_else(|| "EN_ATTENTE".to_string()),
                     int_field(payload, "queue_position").unwrap_or(1),
                     str_field(payload, "notified_at"),
@@ -1641,7 +2256,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
 
         "subjects" => {
             db.execute(
-                "INSERT INTO subjects (id, school_id, name, code, color, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET name=excluded.name, code=excluded.code, color=excluded.color",
+                "INSERT INTO subjects (id, school_id, name, code, color, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET name=excluded.name, code=excluded.code, color=excluded.color, updated_at=excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1655,7 +2270,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
         }
         "grade_types" => {
             db.execute(
-                "INSERT INTO grade_types (id, school_id, name, max_score, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET name=excluded.name, max_score=excluded.max_score",
+                "INSERT INTO grade_types (id, school_id, name, max_score, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET name=excluded.name, max_score=excluded.max_score, updated_at=excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1668,7 +2283,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
         }
         "grading_periods" => {
             db.execute(
-                "INSERT INTO grading_periods (id, school_id, academic_year_id, name, period_order, start_date, end_date, is_active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET name=excluded.name, period_order=excluded.period_order, start_date=excluded.start_date, end_date=excluded.end_date, is_active=excluded.is_active",
+                "INSERT INTO grading_periods (id, school_id, academic_year_id, name, period_order, start_date, end_date, is_active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET name=excluded.name, period_order=excluded.period_order, start_date=excluded.start_date, end_date=excluded.end_date, is_active=excluded.is_active, updated_at=excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1677,7 +2292,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                     int_field(payload, "period_order").unwrap_or(1),
                     str_field(payload, "start_date"),
                     str_field(payload, "end_date"),
-                    bool_field(payload, "is_active") as i64,
+                    int_field(payload, "is_active").unwrap_or(0),
                     ts_field(payload, "created_at"),
                     ts_field(payload, "updated_at"),
                 ],
@@ -1686,7 +2301,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
 
         "class_subjects" => {
             db.execute(
-                "INSERT INTO class_subjects (id, school_id, academic_year_id, class_id, subject_id, teacher_id, coefficient, weekly_hours, subject_type, is_mandatory, order_index, color_icon, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET teacher_id=excluded.teacher_id, coefficient=excluded.coefficient, weekly_hours=excluded.weekly_hours, subject_type=excluded.subject_type, is_mandatory=excluded.is_mandatory, order_index=excluded.order_index, color_icon=excluded.color_icon",
+                "INSERT INTO class_subjects (id, school_id, academic_year_id, class_id, subject_id, teacher_id, coefficient, weekly_hours, subject_type, is_mandatory, order_index, color_icon, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(id) DO UPDATE SET teacher_id=excluded.teacher_id, coefficient=excluded.coefficient, weekly_hours=excluded.weekly_hours, subject_type=excluded.subject_type, is_mandatory=excluded.is_mandatory, order_index=excluded.order_index, color_icon=excluded.color_icon, updated_at=excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1707,7 +2322,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
         }
         "teacher_assignments" => {
             db.execute(
-                "INSERT INTO teacher_assignments (id, school_id, academic_year_id, teacher_id, class_subject_id, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET teacher_id=excluded.teacher_id, class_subject_id=excluded.class_subject_id",
+                "INSERT INTO teacher_assignments (id, school_id, academic_year_id, teacher_id, class_subject_id, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET teacher_id=excluded.teacher_id, class_subject_id=excluded.class_subject_id, updated_at=excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1728,7 +2343,7 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                 is_absent,
             );
             db.execute(
-                "INSERT INTO grades (id, school_id, academic_year_id, enrollment_id, student_id, class_subject_id, grading_period_id, grade_type_id, score, max_score, evaluation_date, notes, recorded_by, is_absent, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) ON CONFLICT(id) DO UPDATE SET score=excluded.score, max_score=excluded.max_score, evaluation_date=excluded.evaluation_date, notes=excluded.notes, is_absent=excluded.is_absent",
+                "INSERT INTO grades (id, school_id, academic_year_id, enrollment_id, student_id, class_subject_id, grading_period_id, grade_type_id, score, max_score, evaluation_date, notes, recorded_by, is_absent, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16) ON CONFLICT(id) DO UPDATE SET score=excluded.score, max_score=excluded.max_score, evaluation_date=excluded.evaluation_date, notes=excluded.notes, is_absent=excluded.is_absent, updated_at=excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
@@ -1750,12 +2365,8 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
             ).map_err(|e| e.to_string())?;
         }
 
-        _ => {
-            // Table non gérée → on l'ignore sans faire échouer la sync
-            println!(
-                "[Inbox] Table '{}' non supportée pour l'upsert.",
-                entity_type
-            );
+        other => {
+            return Err(format!("Table '{}' non supportée pour l'upsert.", other));
         }
     }
 
@@ -2044,10 +2655,10 @@ fn load_pending_mutations(
                     CASE COALESCE(attempt_count, 0)
                         WHEN 0 THEN 0
                         WHEN 1 THEN 0
-                        WHEN 2 THEN 2
-                        WHEN 3 THEN 5
-                        WHEN 4 THEN 10
-                        ELSE 30
+                        WHEN 2 THEN 5
+                        WHEN 3 THEN 15
+                        WHEN 4 THEN 30
+                        ELSE 60
                     END
             )
          ORDER BY
@@ -2117,7 +2728,7 @@ fn load_pending_mutations(
               END
             END,
            created_at ASC
-         LIMIT 20",
+         LIMIT 200",
         )
         .map_err(|e| e.to_string())?;
 
@@ -2160,6 +2771,19 @@ fn mark_mutation_error(db_path: &PathBuf, id: &str, error: &str) {
     }
 }
 
+fn mark_mutation_exhausted(db_path: &PathBuf, id: &str, fallback_error: &str) {
+    if let Ok(db) = Connection::open(db_path) {
+        let _ = db.execute(
+            "UPDATE pending_mutations
+             SET status = 'FAILED',
+                 last_error = COALESCE(NULLIF(TRIM(last_error), ''), ?1),
+                 last_attempt_at = CURRENT_TIMESTAMP
+             WHERE id = ?2",
+            rusqlite::params![fallback_error, id],
+        );
+    }
+}
+
 fn increment_attempt(db_path: &PathBuf, id: &str) {
     if let Ok(db) = Connection::open(db_path) {
         let _ = db.execute(
@@ -2179,73 +2803,130 @@ fn decrement_attempt(db_path: &PathBuf, id: &str) {
 }
 
 /// Enregistre un lot d'enregistrements entrants dans sync_inbox au sein d'une transaction unique.
-/// Idempotent : ignore les enregistrements déjà en attente de traitement (status = 'PENDING').
-fn store_inbox_items(db_path: &PathBuf, entity_type: &str, rows: &[Value]) -> bool {
+/// Propage toute erreur SQLite/JSON sans jamais faire passer un lot échoué pour réussi.
+fn store_inbox_items_result(
+    db_path: &PathBuf,
+    entity_type: &str,
+    rows: &[Value],
+) -> Result<(), String> {
     if rows.is_empty() {
-        return true;
+        return Ok(());
     }
-    let db = match Connection::open(db_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[Inbox] Impossible d'ouvrir SQLite : {}", e);
-            return false;
-        }
-    };
+    let mut db = Connection::open(db_path)
+        .map_err(|e| format!("Impossible d'ouvrir SQLite pour sync_inbox ({}): {}", entity_type, e))?;
+    // `sync_inbox` est une file de réception temporaire (avant `apply_inbox_items`) :
+    // l'établissement ou le parent peut être dans le même lot entrant, donc on ne bloque pas
+    // l'insertion dans l'inbox avant l'ordonnancement FK par `apply_inbox_items`.
+    let _ = db.execute("PRAGMA foreign_keys = OFF;", []);
 
-    let mut ok = true;
-    let _ = db.execute_batch("BEGIN TRANSACTION;");
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Impossible d'ouvrir la transaction sync_inbox ({}): {}", entity_type, e))?;
+
     for row in rows {
-        // store_inbox_item_conn does not return status; check insertion by re-running is costly.
-        // We track only connection-level failures here.
-        store_inbox_item_conn(&db, entity_type, row);
+        store_inbox_item_conn(&tx, entity_type, row)?;
     }
-    if db.execute_batch("COMMIT;").is_err() {
-        ok = false;
-    }
-    ok
+
+    tx.commit()
+        .map_err(|e| format!("Échec COMMIT sync_inbox ({}): {}", entity_type, e))?;
+
+    Ok(())
 }
 
-fn store_inbox_item_conn(db: &Connection, entity_type: &str, row: &Value) {
+/// Conservé pour compatibilité des tests existants.
+#[allow(dead_code)]
+fn store_inbox_items(db_path: &PathBuf, entity_type: &str, rows: &[Value]) -> bool {
+    if let Err(e) = store_inbox_items_result(db_path, entity_type, rows) {
+        eprintln!("[Inbox] {}", e);
+        false
+    } else {
+        true
+    }
+}
+
+fn store_inbox_item_conn(db: &Connection, entity_type: &str, row: &Value) -> Result<(), String> {
     let entity_id = row
         .get("id")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Enregistrement entrant '{}' sans champ 'id' valide", entity_type))?
         .to_string();
-    if entity_id.is_empty() {
-        return;
-    }
-    let school_id = row
+
+    let mut school_id = row
         .get("school_id")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let payload = serde_json::to_string(row).unwrap_or_default();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if school_id.is_none() && (entity_type == "schools" || entity_type == "school") {
+        school_id = Some(entity_id.clone());
+    }
+    if school_id.is_none() && entity_type == "enrollment_history" {
+        if let Some(eid) = row.get("enrollment_id").and_then(|v| v.as_str()) {
+            school_id = db
+                .query_row(
+                    "SELECT school_id FROM enrollments WHERE id = ?1",
+                    rusqlite::params![eid],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+        }
+    }
+    let resolved_school_id = school_id.unwrap_or_default();
+
+    let payload = serde_json::to_string(row).map_err(|e| {
+        format!(
+            "Sérialisation JSON impossible pour sync_inbox ({}/{}): {}",
+            entity_type, entity_id, e
+        )
+    })?;
     let remote_id = entity_id.clone();
 
-    // Idempotence : ne pas insérer de doublon si déjà présent en PENDING
-    let exists: i64 = db.query_row(
-        "SELECT COUNT(*) FROM sync_inbox WHERE remote_id = ?1 AND entity_type = ?2 AND status = 'PENDING'",
-        rusqlite::params![remote_id, entity_type],
-        |row| row.get(0),
-    ).unwrap_or(0);
+    // Idempotence : si une ligne PENDING ou FAILED existe déjà pour cette entité,
+    // actualiser son payload et la remettre en PENDING sans créer de doublon.
+    let existing_id: Option<String> = db
+        .query_row(
+            "SELECT id FROM sync_inbox
+             WHERE remote_id = ?1 AND entity_type = ?2 AND status IN ('PENDING', 'FAILED')
+             ORDER BY received_at DESC LIMIT 1",
+            rusqlite::params![remote_id, entity_type],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Lecture sync_inbox ({}/{}): {}", entity_type, remote_id, e))?;
 
-    if exists > 0 {
-        return;
+    if let Some(eid) = existing_id {
+        db.execute(
+            "UPDATE sync_inbox
+             SET school_id = CASE WHEN ?1 != '' THEN ?1 ELSE school_id END,
+                 operation = 'UPDATE',
+                 payload = ?2,
+                 status = 'PENDING',
+                 error_message = NULL,
+                 received_at = CURRENT_TIMESTAMP
+             WHERE id = ?3",
+            rusqlite::params![resolved_school_id, payload, eid],
+        )
+        .map_err(|e| format!("Mise à jour sync_inbox ({}/{}): {}", entity_type, remote_id, e))?;
+        return Ok(());
     }
 
     let id = uuid::Uuid::new_v4().to_string();
-    if let Err(e) = db.execute(
+    db.execute(
         "INSERT INTO sync_inbox (id, remote_id, school_id, entity_type, entity_id, operation, payload)
          VALUES (?1, ?2, ?3, ?4, ?5, 'UPDATE', ?6)",
-        rusqlite::params![id, remote_id, school_id, entity_type, entity_id, payload],
-    ) {
-        eprintln!("[Inbox] Erreur insertion sync_inbox ({}/{}): {}", entity_type, remote_id, e);
-    }
+        rusqlite::params![id, remote_id, resolved_school_id, entity_type, entity_id, payload],
+    )
+    .map_err(|e| format!("Insertion sync_inbox ({}/{}): {}", entity_type, remote_id, e))?;
+
+    Ok(())
 }
 
 #[allow(dead_code)]
 fn store_inbox_item(db_path: &PathBuf, entity_type: &str, row: &Value) {
-    store_inbox_items(db_path, entity_type, std::slice::from_ref(row));
+    let _ = store_inbox_items(db_path, entity_type, std::slice::from_ref(row));
 }
 
 /// Garantit qu'une ligne d'état existe avant toute lecture ou écriture.
@@ -2323,13 +3004,18 @@ pub(crate) fn load_inbound_cursor_for_school(
 ) -> Option<String> {
     let db = Connection::open(db_path).ok()?;
     if let Some(sid) = school_id {
-        if let Ok(Some(cursor)) = db.query_row(
-            "SELECT inbound_cursor FROM sync_state WHERE school_id = ?1",
-            rusqlite::params![sid],
-            |row| row.get::<_, Option<String>>(0),
-        ) {
-            return Some(cursor);
-        }
+        // Strictement isolé par établissement : on lit uniquement la ligne dédiée `sync-<sid>`
+        // (et jamais `SYNC_STATE_ID` global), afin qu'aucune école n'hérite du curseur d'une autre.
+        return db
+            .query_row(
+                "SELECT inbound_cursor FROM sync_state
+                 WHERE school_id = ?1 AND id != ?2 AND inbound_cursor IS NOT NULL
+                 ORDER BY last_inbound_at DESC LIMIT 1",
+                rusqlite::params![sid, SYNC_STATE_ID],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
     }
 
     db.query_row(
@@ -2356,17 +3042,12 @@ pub(crate) fn save_inbound_cursor_for_school(
             let state_id = format!("sync-{}", sid);
             let _ = db.execute(
                 "INSERT INTO sync_state (id, school_id, device_id, inbound_cursor, last_inbound_at, updated_at, engine_status)
-                 VALUES (?1, ?2, 'local-device', ?3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'IDLE')
-                 ON CONFLICT(id) DO UPDATE SET inbound_cursor = excluded.inbound_cursor,
-                                               last_inbound_at = CURRENT_TIMESTAMP,
-                                               updated_at = CURRENT_TIMESTAMP",
+                 VALUES (?1, ?2, ?1, ?3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'IDLE')
+                 ON CONFLICT(school_id, device_id) DO UPDATE SET
+                    inbound_cursor  = excluded.inbound_cursor,
+                    last_inbound_at = CURRENT_TIMESTAMP,
+                    updated_at      = CURRENT_TIMESTAMP",
                 rusqlite::params![state_id, sid, cursor],
-            );
-            let _ = db.execute(
-                "UPDATE sync_state SET inbound_cursor = ?1, last_inbound_at = CURRENT_TIMESTAMP,
-                        updated_at = CURRENT_TIMESTAMP
-                 WHERE school_id = ?2",
-                rusqlite::params![cursor, sid],
             );
         } else {
             let _ = db.execute(
@@ -2414,8 +3095,9 @@ fn reset_exhausted_mutations(db_path: &PathBuf) -> usize {
     let count = db
         .execute(
             "UPDATE pending_mutations
-             SET status = 'PENDING', attempt_count = 0, last_error = NULL
-             WHERE status = 'FAILED'",
+             SET status = 'PENDING', attempt_count = 0, last_error = NULL, last_attempt_at = NULL
+             WHERE status = 'FAILED'
+                OR (status = 'PENDING' AND COALESCE(attempt_count, 0) >= 5)",
             [],
         )
         .unwrap_or(0);
@@ -2425,32 +3107,89 @@ fn reset_exhausted_mutations(db_path: &PathBuf) -> usize {
     count
 }
 
-/// Empêche d'envoyer une mutation enfant alors qu'une mutation parente est
-/// encore en attente ou en échec : l'envoi de l'enfant échouerait sur la clé
-/// étrangère et resterait en FAILED définitivement, alors que la cause réelle
-/// est chez le parent.
+/// Remet immédiatement en file une mutation ciblée (`FAILED`, `PENDING` ou `SYNCING` bloqué).
+pub fn retry_single_mutation_internal(db_path: &PathBuf, mutation_id: &str) -> Result<bool, String> {
+    ensure_sync_state(db_path);
+    let db = Connection::open(db_path).map_err(|e| e.to_string())?;
+    let changed = db
+        .execute(
+            "UPDATE pending_mutations
+             SET status = 'PENDING', attempt_count = 0, last_error = NULL, last_attempt_at = NULL
+             WHERE id = ?1 AND status IN ('FAILED', 'PENDING', 'SYNCING')",
+            rusqlite::params![mutation_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+/// Dépendances parentales réelles (clés étrangères) d'une entité dans Supabase.
+/// Contrairement au rang linéaire `DEPENDENCY_ORDER`, ce graphe évite qu'un échec
+/// sur une table sans lien FK (ex: `staff` ou `students`) ne bloque indéfiniment
+/// une table indépendante (ex: `fee_structures`, `subjects`, `classes`).
+fn entity_parents(entity_type: &str) -> &'static [&'static str] {
+    match entity_type {
+        "schools" | "school" => &[],
+        "sections" => &["schools"],
+        "levels" => &["schools", "sections"],
+        "series" => &["schools", "levels"],
+        "academic_years" => &["schools"],
+        "classes" => &["schools", "academic_years", "levels", "series"],
+        "staff" => &["schools", "academic_years"],
+        "students" => &["schools"],
+        "enrollments" => &["schools", "academic_years", "students", "classes"],
+        "enrollment_history" => &["enrollments", "classes", "academic_years", "students"],
+        "fee_structures" => &["schools", "academic_years", "classes"],
+        "payments" => &["schools", "academic_years", "enrollments", "students", "fee_structures"],
+        "subjects" => &["schools"],
+        "grade_types" => &["schools"],
+        "grading_periods" => &["schools", "academic_years"],
+        "class_subjects" => &["schools", "academic_years", "classes", "subjects", "staff"],
+        "teacher_assignments" => &["schools", "academic_years", "staff", "class_subjects"],
+        "grades" => &[
+            "schools",
+            "academic_years",
+            "enrollments",
+            "students",
+            "class_subjects",
+            "grading_periods",
+            "grade_types",
+        ],
+        "library_categories" => &["schools"],
+        "library_books" => &["schools", "library_categories"],
+        "library_readers" => &["schools", "students", "staff"],
+        "library_copies" => &["schools", "library_books"],
+        "library_loans" => &["schools", "library_copies", "library_readers", "library_books"],
+        "library_returns" => &["schools", "library_loans", "library_copies", "library_readers"],
+        "library_penalties" => &["schools", "library_readers", "library_loans"],
+        "library_reservations" => &["schools", "library_books", "library_readers", "library_loans"],
+        _ => &[],
+    }
+}
+
+/// Empêche d'envoyer une mutation enfant alors qu'une mutation parente FK est
+/// encore en attente, en cours ou en échec : l'envoi de l'enfant échouerait sur
+/// la clé étrangère, alors que les entités sans relation FK restent indépendantes.
 /// Lorsque `school_id` est précisé, les mutations des autres écoles ne bloquent
 /// pas la progression de l'école concernée.
 fn blocking_parents(db_path: &PathBuf, entity_type: &str, school_id: Option<&str>) -> Vec<String> {
-    let Ok(db) = Connection::open(db_path) else {
+    let parents = entity_parents(entity_type);
+    if parents.is_empty() {
         return Vec::new();
-    };
-    let Some((_, rank)) = DEPENDENCY_ORDER.iter().find(|(t, _)| *t == entity_type) else {
+    }
+    let Ok(db) = Connection::open(db_path) else {
         return Vec::new();
     };
 
     let sql = match school_id {
         Some(_) => {
             "SELECT DISTINCT entity_type FROM pending_mutations
-             WHERE status = 'PENDING'
-               AND COALESCE(attempt_count, 0) < 5
+             WHERE status IN ('PENDING', 'SYNCING', 'FAILED')
                AND entity_type != ?1
                AND school_id = ?2"
         }
         None => {
             "SELECT DISTINCT entity_type FROM pending_mutations
-             WHERE status = 'PENDING'
-               AND COALESCE(attempt_count, 0) < 5
+             WHERE status IN ('PENDING', 'SYNCING', 'FAILED')
                AND entity_type != ?1"
         }
     };
@@ -2487,11 +3226,7 @@ fn blocking_parents(db_path: &PathBuf, entity_type: &str, school_id: Option<&str
 
     types
         .into_iter()
-        .filter(|t| {
-            DEPENDENCY_ORDER
-                .iter()
-                .any(|(name, parent_rank)| name == t && parent_rank < rank)
-        })
+        .filter(|t| parents.contains(&t.as_str()))
         .collect()
 }
 
@@ -2517,6 +3252,7 @@ fn int_field(payload: &Value, key: &str) -> Option<i64> {
 }
 
 /// Champ booléen du payload (PostgreSQL renvoie true/false).
+#[allow(dead_code)]
 fn bool_field(payload: &Value, key: &str) -> bool {
     payload.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
@@ -2610,10 +3346,26 @@ fn residual_failure_summary(db_path: &PathBuf) -> Option<String> {
         )
         .unwrap_or(0);
     if inbox_failed > 0 {
-        return Some(format!(
-            "{} changement(s) reçus n'ont pas pu être appliqués dans la base locale.",
-            inbox_failed
-        ));
+        let top_inbox_error: Option<String> = db
+            .query_row(
+                "SELECT error_message FROM sync_inbox
+                 WHERE status = 'FAILED' AND error_message IS NOT NULL
+                 GROUP BY error_message ORDER BY COUNT(*) DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        return match top_inbox_error {
+            Some(err) => Some(format!(
+                "{} changement(s) reçus en échec d'application locale — {}",
+                inbox_failed,
+                err.chars().take(240).collect::<String>()
+            )),
+            None => Some(format!(
+                "{} changement(s) reçus n'ont pas pu être appliqués dans la base locale.",
+                inbox_failed
+            )),
+        };
     }
 
     let failed: i64 = db
@@ -2780,8 +3532,10 @@ pub fn get_pending_mutations_internal(db_path: &PathBuf) -> Result<Vec<PendingMu
                 COALESCE(attempt_count, 0), created_at, last_error
          FROM pending_mutations
          WHERE status IN ('PENDING', 'FAILED', 'SYNCING')
-         ORDER BY created_at DESC
-         LIMIT 50",
+         ORDER BY
+            CASE status WHEN 'FAILED' THEN 0 WHEN 'SYNCING' THEN 1 ELSE 2 END ASC,
+            created_at ASC
+         LIMIT 200",
         )
         .map_err(|e| e.to_string())?;
 
@@ -4883,5 +5637,527 @@ mod tests {
 
         let resolution2 = check_and_resolve_conflict(&conn, "sections", "sec-conf-1", &remote_newer);
         assert!(matches!(resolution2, ConflictResolution::RemoteWins), "Le distant plus récent doit l'emporter");
+    }
+
+    #[test]
+    fn test_direction_full_initial_sync_imports_all_modules_from_supabase() {
+        let (_guard, db_path) = setup_test_db();
+        let school_id = "school-dir-sync";
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM sync_inbox", []).unwrap();
+            conn.execute("DELETE FROM sync_state", []).unwrap();
+            conn.execute("DELETE FROM academic_years", []).unwrap();
+            conn.execute("DELETE FROM schools", []).unwrap();
+            conn.execute(
+                "INSERT INTO schools (id, name, status) VALUES (?1, 'Placeholder', 'ACTIVE')",
+                rusqlite::params![school_id],
+            )
+            .unwrap();
+        }
+        ensure_sync_state(&db_path);
+
+        let (mock_url, stop_flag, server_handle) = spawn_mock_server(move |line| {
+            if line.contains("/rest/v1/schools") {
+                (
+                    200,
+                    json!([{
+                        "id": "school-dir-sync",
+                        "name": "COLLEGE SAINT LOUIS",
+                        "short_name": "CSL",
+                        "city": "Lomé",
+                        "country": "Togo",
+                        "currency": "XOF",
+                        "head_name": "M. Directeur",
+                        "registration_number": "REG-2026-01",
+                        "status": "ACTIVE",
+                        "updated_at": "2026-11-28T09:00:00Z"
+                    }])
+                    .to_string(),
+                )
+            } else if line.contains("/rest/v1/sections") {
+                (200, json!([{"id":"sec-dir-1","school_id":"school-dir-sync","name":"Collège","updated_at":"2026-11-28T09:01:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/levels") {
+                (200, json!([{"id":"lvl-dir-1","school_id":"school-dir-sync","section_id":"sec-dir-1","name":"6ème","level_order":1,"updated_at":"2026-11-28T09:02:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/series") {
+                (200, json!([{"id":"ser-dir-1","school_id":"school-dir-sync","level_id":"lvl-dir-1","name":"Général","updated_at":"2026-11-28T09:03:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/academic_years") {
+                (200, json!([{"id":"ay-dir-1","school_id":"school-dir-sync","name":"2026-2027","start_date":"2026-09-01","end_date":"2027-06-30","status":"ACTIVE","is_current":true,"updated_at":"2026-11-28T09:04:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/classes") {
+                (200, json!([{"id":"cls-dir-1","school_id":"school-dir-sync","academic_year_id":"ay-dir-1","name":"6ème A","level":"6ème","level_id":"lvl-dir-1","series_id":"ser-dir-1","updated_at":"2026-11-28T09:05:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/students") {
+                (200, json!([{"id":"stu-dir-1","school_id":"school-dir-sync","first_name":"Afi","last_name":"Mensah","gender":"F","matricule":"MAT-001","parent_name":"Kofi Mensah","updated_at":"2026-11-28T09:06:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/enrollments") {
+                (200, json!([{"id":"enr-dir-1","school_id":"school-dir-sync","academic_year_id":"ay-dir-1","student_id":"stu-dir-1","class_id":"cls-dir-1","enrollment_number":"ENR-001","enrollment_type":"NEW","status":"ACTIVE","updated_at":"2026-11-28T09:07:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/fee_structures") {
+                (200, json!([{"id":"fee-dir-1","school_id":"school-dir-sync","academic_year_id":"ay-dir-1","name":"Scolarité Annuelle","amount":5000000,"fee_type":"SCOLARITE","applies_to":"ALL","is_mandatory":true,"created_at":"2026-11-28T09:08:00Z","updated_at":"2026-11-28T09:08:00Z"}]).to_string())
+            } else if line.contains("/rest/v1/payments") {
+                (200, json!([{"id":"pay-dir-1","school_id":"school-dir-sync","academic_year_id":"ay-dir-1","enrollment_id":"enr-dir-1","student_id":"stu-dir-1","fee_structure_id":"fee-dir-1","amount":2500000,"payment_date":"2026-11-28","payment_method":"ESPECES","receipt_number":"REC-2026-0001","recorded_by":"direction@csl.tg","status":"VALID","created_at":"2026-11-28T09:09:00Z","updated_at":"2026-11-28T09:09:00Z"}]).to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+
+        let client = Client::new();
+        let res = Runtime::new().unwrap().block_on(async {
+            process_inbox(&db_path, &client, &mock_url, "anon", "jwt").await
+        });
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
+
+        assert!(res.is_ok(), "La sync initiale complète Direction doit réussir: {:?}", res);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let (school_name, head_name, reg_num): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT name, head_name, registration_number FROM schools WHERE id = ?1",
+                rusqlite::params![school_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(school_name, "COLLEGE SAINT LOUIS");
+        assert_eq!(head_name.as_deref(), Some("M. Directeur"));
+        assert_eq!(reg_num.as_deref(), Some("REG-2026-01"));
+
+        let year_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM academic_years WHERE school_id = ?1 AND status = 'ACTIVE' AND is_current = 1",
+                rusqlite::params![school_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(year_count, 1);
+
+        let (cls_level_id, cls_series_id): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT level_id, series_id FROM classes WHERE id = 'cls-dir-1' AND school_id = ?1",
+                rusqlite::params![school_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cls_level_id.as_deref(), Some("lvl-dir-1"));
+        assert_eq!(cls_series_id.as_deref(), Some("ser-dir-1"));
+
+        let fee_amount: i64 = conn
+            .query_row(
+                "SELECT amount FROM fee_structures WHERE id = 'fee-dir-1' AND school_id = ?1",
+                rusqlite::params![school_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fee_amount, 5000000);
+
+        let (pay_amount, pay_receipt, pay_status): (i64, String, String) = conn
+            .query_row(
+                "SELECT amount, receipt_number, status FROM payments WHERE id = 'pay-dir-1' AND school_id = ?1",
+                rusqlite::params![school_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(pay_amount, 2500000);
+        assert_eq!(pay_receipt, "REC-2026-0001");
+        assert_eq!(pay_status, "VALID");
+
+        // Vérifier que les requêtes financières utilisées par Direction lisent bien les données importées
+        let (sum_due, sum_paid): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COALESCE(SUM(amount),0) FROM fee_structures WHERE school_id = ?1 AND academic_year_id = 'ay-dir-1'),
+                        (SELECT COALESCE(SUM(amount),0) FROM payments WHERE school_id = ?1 AND academic_year_id = 'ay-dir-1' AND status = 'VALID')",
+                rusqlite::params![school_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sum_due, 5000000);
+        assert_eq!(sum_paid, 2500000);
+
+        let status = get_sync_status_internal(&db_path).unwrap();
+        assert_eq!(status.inbox_pending, 0);
+        assert!(status.last_error.is_none());
+    }
+
+    #[test]
+    fn test_fee_structures_and_payments_receive_update_no_duplicates() {
+        let (_guard, db_path) = setup_test_db();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO students (id, school_id, first_name, last_name) VALUES ('stu-fin-1', 'school-sync-1', 'Koffi', 'Doe')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO classes (id, school_id, academic_year_id, name, level) VALUES ('cls-fin-1', 'school-sync-1', 'ay-1', '5ème A', '5ème')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO enrollments (id, school_id, academic_year_id, student_id, class_id, enrollment_type, status) VALUES ('enr-fin-1', 'school-sync-1', 'ay-1', 'stu-fin-1', 'cls-fin-1', 'NEW', 'ACTIVE')",
+            [],
+        )
+        .unwrap();
+
+        let fee_v1 = json!({
+            "id": "fee-upd-1",
+            "school_id": "school-sync-1",
+            "academic_year_id": "ay-1",
+            "name": "Inscription",
+            "amount": 1500000,
+            "fee_type": "INSCRIPTION",
+            "applies_to": "ALL",
+            "is_mandatory": true,
+            "created_at": "2026-11-20T10:00:00Z",
+            "updated_at": "2026-11-20T10:00:00Z"
+        });
+        let pay_v1 = json!({
+            "id": "pay-upd-1",
+            "school_id": "school-sync-1",
+            "academic_year_id": "ay-1",
+            "enrollment_id": "enr-fin-1",
+            "student_id": "stu-fin-1",
+            "fee_structure_id": "fee-upd-1",
+            "amount": 1500000,
+            "payment_date": "2026-11-20",
+            "payment_method": "MOBILE_MONEY",
+            "receipt_number": "REC-100",
+            "recorded_by": "compta@school.tg",
+            "status": "VALID",
+            "created_at": "2026-11-20T10:05:00Z",
+            "updated_at": "2026-11-20T10:05:00Z"
+        });
+        store_inbox_items_result(&db_path, "fee_structures", &[fee_v1]).unwrap();
+        store_inbox_items_result(&db_path, "payments", &[pay_v1]).unwrap();
+        assert_eq!(apply_inbox_items(&db_path), 0);
+
+        // Mise à jour distante (montant modifié + paiement annulé)
+        let fee_v2 = json!({
+            "id": "fee-upd-1",
+            "school_id": "school-sync-1",
+            "academic_year_id": "ay-1",
+            "name": "Inscription Révisée",
+            "amount": 2000000,
+            "fee_type": "INSCRIPTION",
+            "applies_to": "ALL",
+            "is_mandatory": false,
+            "created_at": "2026-11-20T10:00:00Z",
+            "updated_at": "2026-11-21T10:00:00Z"
+        });
+        let pay_v2 = json!({
+            "id": "pay-upd-1",
+            "school_id": "school-sync-1",
+            "academic_year_id": "ay-1",
+            "enrollment_id": "enr-fin-1",
+            "student_id": "stu-fin-1",
+            "fee_structure_id": "fee-upd-1",
+            "amount": 1500000,
+            "payment_date": "2026-11-20",
+            "payment_method": "MOBILE_MONEY",
+            "receipt_number": "REC-100",
+            "recorded_by": "compta@school.tg",
+            "status": "CANCELLED",
+            "cancelled_at": "2026-11-21T11:00:00Z",
+            "cancel_reason": "Erreur de saisie",
+            "created_at": "2026-11-20T10:05:00Z",
+            "updated_at": "2026-11-21T11:00:00Z"
+        });
+        store_inbox_items_result(&db_path, "fee_structures", &[fee_v2]).unwrap();
+        store_inbox_items_result(&db_path, "payments", &[pay_v2]).unwrap();
+        assert_eq!(apply_inbox_items(&db_path), 0);
+
+        let fee_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM fee_structures WHERE id = 'fee-upd-1'", [], |r| r.get(0))
+            .unwrap();
+        let (fee_name, fee_amt, fee_mand): (String, i64, i64) = conn
+            .query_row(
+                "SELECT name, amount, is_mandatory FROM fee_structures WHERE id = 'fee-upd-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(fee_count, 1);
+        assert_eq!(fee_name, "Inscription Révisée");
+        assert_eq!(fee_amt, 2000000);
+        assert_eq!(fee_mand, 0);
+
+        let pay_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM payments WHERE id = 'pay-upd-1'", [], |r| r.get(0))
+            .unwrap();
+        let (pay_status, cancel_reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, cancel_reason FROM payments WHERE id = 'pay-upd-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pay_count, 1);
+        assert_eq!(pay_status, "CANCELLED");
+        assert_eq!(cancel_reason.as_deref(), Some("Erreur de saisie"));
+    }
+
+    #[test]
+    fn test_inbox_strict_dependency_order_when_children_received_first() {
+        let (_guard, db_path) = setup_test_db();
+        let conn = Connection::open(&db_path).unwrap();
+        // L'absence de `school-ord` avant le batch simule un démarrage réel où
+        // `store_inbox_items_result` insère les enregistrements avant l'upsert de `schools`.
+        let _ = conn.execute("PRAGMA foreign_keys = OFF", []);
+        // des `received_at` inversés : apply_inbox_items doit appliquer l'ordre strict
+        // schools → sections → levels → series → academic_years → classes → students → enrollments → fee_structures → payments.
+        let ordered_reverse = vec![
+            ("in-pay", "payments", "pay-ord-1", "2026-11-01T00:00:01Z", json!({"id":"pay-ord-1","school_id":"school-ord","academic_year_id":"ay-ord-1","enrollment_id":"enr-ord-1","student_id":"stu-ord-1","fee_structure_id":"fee-ord-1","amount":10000,"payment_date":"2026-11-01","payment_method":"ESPECES","receipt_number":"R-ORD-1","recorded_by":"dir","status":"VALID"})),
+            ("in-fee", "fee_structures", "fee-ord-1", "2026-11-01T00:00:02Z", json!({"id":"fee-ord-1","school_id":"school-ord","academic_year_id":"ay-ord-1","name":"Frais Ordre","amount":10000,"fee_type":"SCOLARITE","applies_to":"ALL","is_mandatory":true})),
+            ("in-enr", "enrollments", "enr-ord-1", "2026-11-01T00:00:03Z", json!({"id":"enr-ord-1","school_id":"school-ord","academic_year_id":"ay-ord-1","student_id":"stu-ord-1","class_id":"cls-ord-1","enrollment_type":"NEW","status":"ACTIVE"})),
+            ("in-stu", "students", "stu-ord-1", "2026-11-01T00:00:04Z", json!({"id":"stu-ord-1","school_id":"school-ord","first_name":"Kodjo","last_name":"Toto"})),
+            ("in-cls", "classes", "cls-ord-1", "2026-11-01T00:00:05Z", json!({"id":"cls-ord-1","school_id":"school-ord","academic_year_id":"ay-ord-1","name":"3ème A","level":"3ème","level_id":"lvl-ord-1","series_id":"ser-ord-1"})),
+            ("in-ay", "academic_years", "ay-ord-1", "2026-11-01T00:00:06Z", json!({"id":"ay-ord-1","school_id":"school-ord","name":"2026-2027","status":"ACTIVE","is_current":true})),
+            ("in-ser", "series", "ser-ord-1", "2026-11-01T00:00:07Z", json!({"id":"ser-ord-1","school_id":"school-ord","level_id":"lvl-ord-1","name":"D"})),
+            ("in-lvl", "levels", "lvl-ord-1", "2026-11-01T00:00:08Z", json!({"id":"lvl-ord-1","school_id":"school-ord","section_id":"sec-ord-1","name":"3ème","level_order":4})),
+            ("in-sec", "sections", "sec-ord-1", "2026-11-01T00:00:09Z", json!({"id":"sec-ord-1","school_id":"school-ord","name":"Collège"})),
+            ("in-sch", "schools", "school-ord", "2026-11-01T00:00:10Z", json!({"id":"school-ord","name":"École Ordre Strict","status":"ACTIVE"})),
+        ];
+
+        for (in_id, etype, eid, rcv, payload) in ordered_reverse {
+            conn.execute(
+                "INSERT INTO sync_inbox (id, remote_id, school_id, entity_type, entity_id, operation, payload, status, received_at)
+                 VALUES (?1, ?2, 'school-ord', ?3, ?2, 'UPDATE', ?4, 'PENDING', ?5)",
+                rusqlite::params![in_id, eid, etype, payload.to_string(), rcv],
+            )
+            .unwrap();
+        }
+
+        let failures = apply_inbox_items(&db_path);
+        assert_eq!(failures, 0, "Toutes les entités doivent être appliquées dans l'ordre FK");
+
+        let applied: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_inbox WHERE school_id = 'school-ord' AND status = 'APPLIED'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied, 10);
+    }
+
+    #[test]
+    fn test_independent_entities_not_blocked_by_unrelated_failed_parent() {
+        let (_guard, db_path) = setup_test_db();
+        let conn = Connection::open(&db_path).unwrap();
+
+        conn.execute(
+            "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload, status, attempt_count, last_error)
+             VALUES ('mut-fail-student', 'school-sync-1', 'students', 'stu-bad-1', 'INSERT', '{}', 'FAILED', 5, 'Invalid data')",
+            [],
+        )
+        .unwrap();
+
+        // Une entité sans FK sur `students` (ex: `fee_structures`, `subjects`) ne doit PAS être bloquée
+        assert!(
+            blocking_parents(&db_path, "fee_structures", Some("school-sync-1")).is_empty(),
+            "fee_structures ne doit pas être bloquée par un échec sur students"
+        );
+        assert!(
+            blocking_parents(&db_path, "subjects", Some("school-sync-1")).is_empty(),
+            "subjects ne doit pas être bloquée par un échec sur students"
+        );
+
+        // En revanche, un enfant FK direct (`enrollments`) doit attendre le parent `students`
+        let blockers = blocking_parents(&db_path, "enrollments", Some("school-sync-1"));
+        assert!(
+            blockers.contains(&"students".to_string()),
+            "enrollments doit rester bloqué tant que son parent FK students est en échec"
+        );
+    }
+
+    #[test]
+    fn test_network_error_preserves_attempt_count_and_failed_single_retry_recovers() {
+        let (_guard, db_path) = setup_test_db();
+        ensure_sync_state(&db_path);
+        let conn = Connection::open(&db_path).unwrap();
+
+        // Port TCP fermé -> erreur réseau pure : attempt_count ne doit pas être consommé
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let dead_url = format!("http://127.0.0.1:{}", dead_port);
+
+        conn.execute(
+            "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload, status, attempt_count)
+             VALUES ('mut-net-1', 'school-sync-1', 'sections', 'sec-net-1', 'INSERT',
+                     '{\"id\":\"sec-net-1\",\"school_id\":\"school-sync-1\",\"name\":\"Primaire\"}', 'PENDING', 0)",
+            [],
+        )
+        .unwrap();
+
+        let rt = Runtime::new().unwrap();
+        let client = Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+        let net_res = rt.block_on(process_outbox(&db_path, &client, &dead_url, "anon", "jwt"));
+        assert!(net_res.is_err());
+
+        let (st, att): (String, i64) = conn
+            .query_row(
+                "SELECT status, attempt_count FROM pending_mutations WHERE id = 'mut-net-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "PENDING");
+        assert_eq!(att, 0, "Une coupure réseau ne doit jamais consommer attempt_count");
+
+        // Tester ensuite épuisement à 5 tentatives -> passage explicite en FAILED + reprise ciblée
+        conn.execute(
+            "UPDATE pending_mutations SET attempt_count = 4, last_attempt_at = NULL WHERE id = 'mut-net-1'",
+            [],
+        )
+        .unwrap();
+
+        let (fail_url, stop_fail, handle_fail) = spawn_mock_server(|_| {
+            (503, "{\"message\":\"Service unavailable\"}".to_string())
+        });
+        let _ = rt.block_on(process_outbox(&db_path, &client, &fail_url, "anon", "jwt"));
+        stop_fail.store(true, Ordering::Relaxed);
+        let _ = handle_fail.join();
+
+        let (st_after_5, att_after_5, err_after_5): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT status, attempt_count, last_error FROM pending_mutations WHERE id = 'mut-net-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(st_after_5, "FAILED", "La 5ème erreur temporaire doit basculer vers FAILED");
+        assert_eq!(att_after_5, 5);
+        assert!(err_after_5.unwrap_or_default().contains("503"));
+
+        // Reprise ciblée puis succès sur serveur revenu en ligne
+        let requeued = retry_single_mutation_internal(&db_path, "mut-net-1").unwrap();
+        assert!(requeued);
+
+        let (ok_url, stop_ok, handle_ok) = spawn_mock_server(|_| (200, "[]".to_string()));
+        let ok_res = rt.block_on(process_outbox(&db_path, &client, &ok_url, "anon", "jwt"));
+        stop_ok.store(true, Ordering::Relaxed);
+        let _ = handle_ok.join();
+        assert!(ok_res.is_ok(), "Après retry ciblé, la mutation doit réussir: {:?}", ok_res);
+
+        let st_final: String = conn
+            .query_row("SELECT status FROM pending_mutations WHERE id = 'mut-net-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st_final, "SYNCED");
+    }
+
+    #[test]
+    fn test_inbox_failure_keeps_cursor_unmoved_and_rejects_unknown_table() {
+        let (_guard, db_path) = setup_test_db();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let _ = conn.execute("PRAGMA foreign_keys = OFF", []);
+            conn.execute("DELETE FROM schools WHERE id != 'school-sync-1'", []).unwrap();
+            conn.execute(
+                "INSERT INTO sync_inbox (id, remote_id, school_id, entity_type, entity_id, operation, payload, status)
+                 VALUES ('in-unk-1', 'unk-1', 'school-sync-1', 'non_existent_table', 'unk-1', 'UPDATE', '{\"id\":\"unk-1\"}', 'PENDING')",
+                [],
+            )
+            .unwrap();
+        }
+        ensure_sync_state(&db_path);
+
+        let failures = apply_inbox_items(&db_path);
+        assert_eq!(failures, 1, "Une table inconnue ne doit jamais être considérée appliquée");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let (st, err_msg): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, error_message FROM sync_inbox WHERE id = 'in-unk-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "FAILED");
+        assert!(err_msg.unwrap_or_default().contains("non supportée"));
+
+        // Nettoyer la ligne inconnue, puis vérifier que HTTP 500 sur une table bloque l'avancée du curseur
+        conn.execute("DELETE FROM sync_inbox", []).unwrap();
+        let (mock_url, stop_flag, server_handle) = spawn_mock_server(|line| {
+            if line.contains("/rest/v1/payments") {
+                (500, "{\"message\":\"Internal Server Error\"}".to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let client = Client::new();
+        let res = Runtime::new().unwrap().block_on(async {
+            process_inbox(&db_path, &client, &mock_url, "anon", "jwt").await
+        });
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
+
+        assert!(res.is_err(), "Un échec sur /rest/v1/payments doit retourner Err et ne pas avancer le curseur");
+        assert!(
+            load_inbound_cursor_for_school(&db_path, Some("school-sync-1")).is_none(),
+            "Le curseur entrant ne doit pas avancer tant que toutes les tables n'ont pas réussi"
+        );
+    }
+
+    #[test]
+    fn test_conflict_local_wins_during_apply_inbox_items() {
+        let (_guard, db_path) = setup_test_db();
+        let conn = Connection::open(&db_path).unwrap();
+
+        // État local modifié hors ligne plus récent
+        conn.execute(
+            "INSERT INTO fee_structures (id, school_id, academic_year_id, name, amount, fee_type, applies_to, is_mandatory, created_at, updated_at)
+             VALUES ('fee-conf-1', 'school-sync-1', 'ay-1', 'Tarif Local Prioritaire', 3000000, 'SCOLARITE', 'ALL', 1, '2026-11-28T10:00:00Z', '2099-01-01T12:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload, status, created_at)
+             VALUES ('mut-conf-fee-1', 'school-sync-1', 'fee_structures', 'fee-conf-1', 'UPDATE', '{}', 'PENDING', '2099-01-01T12:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let remote_older = json!({
+            "id": "fee-conf-1",
+            "school_id": "school-sync-1",
+            "academic_year_id": "ay-1",
+            "name": "Ancien Tarif Cloud",
+            "amount": 1000000,
+            "fee_type": "SCOLARITE",
+            "applies_to": "ALL",
+            "is_mandatory": true,
+            "created_at": "2026-01-01T08:00:00Z",
+            "updated_at": "2026-01-01T09:00:00Z"
+        });
+        store_inbox_items_result(&db_path, "fee_structures", &[remote_older]).unwrap();
+        assert_eq!(apply_inbox_items(&db_path), 0);
+
+        let (name, amount): (String, i64) = conn
+            .query_row(
+                "SELECT name, amount FROM fee_structures WHERE id = 'fee-conf-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Tarif Local Prioritaire");
+        assert_eq!(amount, 3000000);
+    }
+
+    #[test]
+    fn test_multi_school_cursor_isolation_never_inherits_global_or_other_school() {
+        let (_guard, db_path) = setup_test_db();
+        ensure_sync_state(&db_path);
+
+        // École 1 synchronisée
+        save_inbound_cursor_for_school(&db_path, Some("school-1"), "2026-11-28T10:00:00Z");
+        // Également définir un curseur sur SYNC_STATE_ID global
+        save_inbound_cursor_for_school(&db_path, None, "2026-11-28T12:00:00Z");
+
+        assert_eq!(
+            load_inbound_cursor_for_school(&db_path, Some("school-1")).as_deref(),
+            Some("2026-11-28T10:00:00Z")
+        );
+        // Une deuxième école sur le même ordinateur ne doit JAMAIS hériter du curseur global ou d'une autre école
+        assert!(
+            load_inbound_cursor_for_school(&db_path, Some("school-sync-1")).is_none(),
+            "Une nouvelle école doit démarrer sans curseur pour effectuer une sync initiale complète"
+        );
     }
 }

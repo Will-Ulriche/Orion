@@ -113,6 +113,17 @@ export default function Pedagogie() {
   const { selectedYear } = useYear();
   const [tab, setTab] = useState<Tab>('config');
   const [saisieKey, setSaisieKey] = useState(0);
+  const [syncRefreshKey, setSyncRefreshKey] = useState(0);
+
+  useEffect(() => {
+    const onRefresh = () => setSyncRefreshKey(k => k + 1);
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, []);
 
   const canConfigure = rolesLoaded && roles.includes('DIRECTION');
   const canEnterGrades = rolesLoaded && (roles.includes('DIRECTION') || roles.includes('PROFESSEUR'));
@@ -196,7 +207,7 @@ export default function Pedagogie() {
             {activeTab === 'config' && canConfigure && <TabConfig schoolId={schoolId} yearId={selectedYear?.id ?? ''} />}
             {activeTab === 'saisie' && canEnterGrades && (
               <TabSaisie
-                key={saisieKey}
+                key={`${saisieKey}-${syncRefreshKey}`}
                 schoolId={schoolId}
                 yearId={selectedYear?.id ?? ''}
                 restricted={isTeacherOnly}
@@ -273,6 +284,18 @@ function TabConfig({ schoolId, yearId }: { schoolId: string; yearId: string }) {
   }, [schoolId, yearId]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const onRefresh = () => {
+      load();
+      if (selectedClass) loadClassSubjects(selectedClass.id);
+    };
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, [load, selectedClass, loadClassSubjects]);
   useEffect(() => { if (selectedClass) loadClassSubjects(selectedClass.id); }, [selectedClass, loadClassSubjects]);
   // Recharge quand on revient sur l'onglet "Matière/Classe" pour voir les affectations prof
   useEffect(() => {
@@ -1783,6 +1806,17 @@ function PanelProfesseurs({ schoolId, yearId }: { schoolId: string; yearId: stri
   }, [schoolId, yearId, classes]);
 
   useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const onRefresh = () => {
+      load();
+    };
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, [load]);
   useEffect(() => { if (classes.length > 0) loadClassSubjectsForStaff(); }, [classes, loadClassSubjectsForStaff]);
 
   const showSuccess = (msg: string) => {

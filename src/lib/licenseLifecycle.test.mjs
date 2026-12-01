@@ -368,10 +368,10 @@ test('RÉPARATION BOUCLE CONNEXION DIRECTION : RLS users/profiles/user_roles, r�
   const login = read('../../src/pages/Login.tsx');
   assert.match(login, /\[AuthDiagnosis\] Rôles lus au login:/);
 
-  // 5. commands.rs : repli school_id côté Rust
+  // 5. commands.rs : rejet strict des établissements non autorisés côté Rust (repli géré côté frontend via user_roles)
   const commands = read('../../src-tauri/src/commands.rs');
   assert.match(commands, /\*s != "school-main"/);
-  assert.match(commands, /repli sur première école autorisée/);
+  assert.match(commands, /Accès refusé à l'établissement/);
   assert.match(commands, /authorized_schools\[0\]\.clone\(\)/);
 });
 

@@ -192,6 +192,16 @@ export default function Bibliotheque() {
 
   useEffect(() => { reload(); }, [reload, refreshKey]);
 
+  useEffect(() => {
+    const onRefresh = () => setRefreshKey(k => k + 1);
+    window.addEventListener('orion:sync-completed', onRefresh);
+    window.addEventListener('orion:license-validated', onRefresh);
+    return () => {
+      window.removeEventListener('orion:sync-completed', onRefresh);
+      window.removeEventListener('orion:license-validated', onRefresh);
+    };
+  }, []);
+
 
   const TABS: { value: Tab; label: string; icon: any; count?: number }[] = [
     { value: 'catalogue', label: 'Catalogue', icon: BookMarked, count: dash?.total_books },
