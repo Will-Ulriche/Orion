@@ -1,17 +1,32 @@
 -- ============================================================
 -- Migration : lien entre les profils utilisateurs et le personnel
 -- ============================================================
--- `public.profiles.id` et `public.staff.id` sont des UUID dans le schéma
--- distant Supabase : `staff_id` est de type UUID avec référence à public.staff(id).
--- Un profil utilisateur peut être rattaché à une fiche du personnel.
+-- Adapte dynamiquement le type de `profiles.staff_id` (UUID ou TEXT)
+-- au type réel de `public.staff(id)` sur l'instance cible.
 DO $$
+DECLARE
+  v_staff_id_type TEXT;
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'profiles' AND column_name = 'staff_id'
   ) THEN
-    ALTER TABLE public.profiles ADD COLUMN staff_id UUID REFERENCES public.staff(id) ON DELETE SET NULL;
+    SELECT CASE WHEN udt_name = 'uuid' THEN 'UUID' ELSE 'TEXT' END
+      INTO v_staff_id_type
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'staff' AND column_name = 'id'
+    LIMIT 1;
+
+    IF v_staff_id_type IS NULL THEN
+      v_staff_id_type := 'TEXT';
+    END IF;
+
+    EXECUTE format(
+      'ALTER TABLE public.profiles ADD COLUMN staff_id %s REFERENCES public.staff(id) ON DELETE SET NULL',
+      v_staff_id_type
+    );
   END IF;
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_profiles_staff ON public.profiles(staff_id);
+NOTIFY pgrst, 'reload schema';
