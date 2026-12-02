@@ -110,3 +110,28 @@ test("la page Pedagogie n'offre ni configuration ni saisie à la Secrétaire", (
   );
   assert.equal(pedagogieSource.includes('ADMIN_ROLES'), false);
 });
+
+test('ComptesSuperAdmin charge le personnel via Edge Function SUPER_ADMIN sans appeler get_staff local', () => {
+  const comptesSource = readFileSync(
+    new URL('../pages/superadmin/ComptesSuperAdmin.tsx', import.meta.url),
+    'utf8',
+  );
+  const edgeListUsersSource = readFileSync(
+    new URL('../../supabase/functions/admin-list-users/index.ts', import.meta.url),
+    'utf8',
+  );
+  assert.equal(comptesSource.includes("'get_staff'"), false);
+  assert.equal(comptesSource.includes('listSchoolActiveStaff'), true);
+  assert.match(edgeListUsersSource, /requireSuperAdmin\(req\)/);
+  assert.match(edgeListUsersSource, /staffSchoolId/);
+});
+
+test('register_or_reactivate_device autorise les membres rattachés sur un poste déjà actif mais réserve l activation à DIRECTION', () => {
+  const deviceMig = readFileSync(
+    new URL('../../supabase/migrations/20261202100000_allow_school_members_on_active_device.sql', import.meta.url),
+    'utf8',
+  );
+  assert.match(deviceMig, /v_already_active_on_license := FOUND/);
+  assert.match(deviceMig, /IF NOT v_already_active_on_license/);
+  assert.match(deviceMig, /has_school_role\(v_lic\.school_id::text, ARRAY\['DIRECTION'\]::text\[\]\)/);
+});

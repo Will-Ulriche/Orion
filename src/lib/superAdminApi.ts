@@ -187,6 +187,35 @@ async function resolveRoleId(roleName: string): Promise<string> {
   return created.id;
 }
 
+export interface SchoolStaffSummary {
+  id: string;
+  school_id: string;
+  nom: string;
+  prenoms: string;
+  matricule: string | null;
+  type_personnel: string | null;
+  fonction: string | null;
+  email: string | null;
+  telephone_principal: string | null;
+  est_actif: boolean;
+}
+
+/**
+ * Liste le personnel actif d'une école côté Supabase via l'Edge Function
+ * réservée au Super-Admin (sans assouplir les politiques RLS de `public.staff`).
+ */
+export async function listSchoolActiveStaff(schoolId: string): Promise<SchoolStaffSummary[]> {
+  const res = await invokeAdminFunction<{ staff?: SchoolStaffSummary[] }>('admin-list-users', {
+    staffSchoolId: schoolId,
+  });
+  if (!res || !Array.isArray(res.staff)) {
+    throw new Error(
+      "L'Edge Function 'admin-list-users' sur Supabase n'est pas à jour pour charger le personnel à distance. Déployez la dernière version (`supabase functions deploy admin-list-users`).",
+    );
+  }
+  return res.staff.filter((s) => Boolean(s.est_actif));
+}
+
 /**
  * Résout la fiche du personnel à rattacher au compte.
  * Priorité à l'identifiant fourni par l'interface, puis rapprochement par email.
@@ -206,14 +235,33 @@ async function resolveStaffId(
     if (data?.id) return data.id;
   }
 
-  if (!email) return null;
-  const { data } = await supabase
-    .from('staff')
-    .select('id')
-    .eq('school_id', schoolId)
-    .ilike('email', email)
-    .maybeSingle();
-  return data?.id ?? null;
+  if (email) {
+    const { data } = await supabase
+      .from('staff')
+      .select('id')
+      .eq('school_id', schoolId)
+      .ilike('email', email)
+      .maybeSingle();
+    if (data?.id) return data.id;
+  }
+
+  // Repli via Edge Function si la session SUPER_ADMIN est bloquée par la RLS sur `public.staff`
+  try {
+    const staffList = await listSchoolActiveStaff(schoolId);
+    if (explicitStaffId) {
+      const byId = staffList.find((s) => s.id === explicitStaffId);
+      if (byId) return byId.id;
+    }
+    if (email) {
+      const normalized = email.trim().toLowerCase();
+      const byEmail = staffList.find((s) => (s.email ?? '').trim().toLowerCase() === normalized);
+      if (byEmail) return byEmail.id;
+    }
+  } catch {
+    return explicitStaffId ?? null;
+  }
+
+  return explicitStaffId ?? null;
 }
 
 // ─── Établissements ─────────────────────────────────────────

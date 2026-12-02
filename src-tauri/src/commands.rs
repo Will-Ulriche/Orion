@@ -3712,7 +3712,6 @@ pub fn migrate_student(
 
     let history_payload = serde_json::json!({
         "id": history_id,
-        "school_id": school_id,
         "enrollment_id": enrollment_id,
         "student_id": student_id,
         "academic_year_id": target_academic_year_id,
@@ -3815,7 +3814,6 @@ pub fn bulk_migrate_students(
 
         let history_payload = serde_json::json!({
             "id": history_id,
-            "school_id": school_id,
             "enrollment_id": enrollment_id,
             "student_id": item.student_id,
             "academic_year_id": target_academic_year_id,
@@ -9692,6 +9690,1414 @@ pub fn get_school_dashboard_stats(
     })
 }
 
+// ───────────────────────────────────────────────────────────────────────────
+// Importation en masse (Excel / CSV) : Personnel & Structure / Classes
+// ───────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StaffImportRow {
+    pub row_number: usize,
+    pub matricule: Option<String>,
+    pub nom: String,
+    pub prenoms: String,
+    pub sexe: Option<String>,
+    pub date_naissance: Option<String>,
+    pub lieu_naissance: Option<String>,
+    pub nationalite: Option<String>,
+    pub situation_matrimoniale: Option<String>,
+    pub nombre_enfants: Option<i64>,
+    pub telephone_principal: Option<String>,
+    pub telephone_secondaire: Option<String>,
+    pub email: Option<String>,
+    pub adresse: Option<String>,
+    pub type_personnel: Option<String>,
+    pub fonction: Option<String>,
+    pub statut_professionnel: Option<String>,
+    pub categorie: Option<String>,
+    pub grade: Option<String>,
+    pub diplome_academique: Option<String>,
+    pub diplome_professionnel: Option<String>,
+    pub specialite: Option<String>,
+    pub date_recrutement: Option<String>,
+    pub matiere_principale: Option<String>,
+    pub volume_horaire_hebdo: Option<f64>,
+    pub est_prof_principal: bool,
+    pub est_responsable_classe: bool,
+    pub statut_administratif: Option<String>,
+    pub est_actif: Option<bool>,
+    pub observations: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClassImportRow {
+    pub row_number: usize,
+    pub name: String,
+    pub section_name: Option<String>,
+    pub level_name: Option<String>,
+    pub series_name: Option<String>,
+    pub homeroom_teacher_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportRowError {
+    pub row_number: usize,
+    pub label: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct BatchImportReport {
+    pub created: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub sections_created: usize,
+    pub levels_created: usize,
+    pub series_created: usize,
+    pub subjects_created: usize,
+    pub enrollments_created: usize,
+    pub errors: Vec<ImportRowError>,
+}
+
+fn find_staff_id_by_ref(
+    tx: &rusqlite::Transaction<'_>,
+    school_id: &str,
+    teacher_ref: &str,
+) -> Result<Option<String>, String> {
+    tx.query_row(
+        "SELECT id FROM staff
+         WHERE school_id = ?1
+           AND (LOWER(TRIM(COALESCE(matricule, ''))) = LOWER(?2)
+             OR LOWER(TRIM(COALESCE(email, ''))) = LOWER(?2)
+             OR LOWER(TRIM(nom || ' ' || prenoms)) = LOWER(?2)
+             OR LOWER(TRIM(prenoms || ' ' || nom)) = LOWER(?2))
+         LIMIT 1",
+        rusqlite::params![school_id, teacher_ref],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn clean_opt(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn next_staff_matricule(conn: &Connection, school_id: &str, counter: &mut i64) -> String {
+    loop {
+        *counter += 1;
+        let candidate = format!("PER-{:04}", *counter);
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM staff WHERE school_id = ?1 AND LOWER(COALESCE(matricule, '')) = LOWER(?2)",
+                rusqlite::params![school_id, candidate],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return candidate;
+        }
+    }
+}
+
+pub fn import_staff_batch_conn(
+    conn: &mut rusqlite::Connection,
+    school_id: &str,
+    rows: &[StaffImportRow],
+    duplicate_mode: &str,
+) -> Result<BatchImportReport, String> {
+    let caller = crate::auth_guard::authorize(conn, school_id, &["DIRECTION"])?;
+    let update_duplicates = duplicate_mode.trim().eq_ignore_ascii_case("update");
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Impossible de démarrer la transaction d'import : {}", e))?;
+
+    let mut report = BatchImportReport::default();
+
+    let mut matricule_counter: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM staff WHERE school_id = ?1",
+            rusqlite::params![school_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for row in rows {
+        let nom = row.nom.trim().to_string();
+        let prenoms = row.prenoms.trim().to_string();
+        let label = format!("{} {}", nom, prenoms).trim().to_string();
+
+        if nom.is_empty() || prenoms.is_empty() {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label: if label.is_empty() {
+                    format!("Ligne {}", row.row_number)
+                } else {
+                    label
+                },
+                reason: "Nom et prénoms obligatoires.".to_string(),
+            });
+            continue;
+        }
+
+        let matricule = clean_opt(row.matricule.as_deref());
+        let email = clean_opt(row.email.as_deref());
+
+        let existing_id: Option<String> = if let Some(ref mat) = matricule {
+            tx.query_row(
+                "SELECT id FROM staff WHERE school_id = ?1 AND LOWER(TRIM(COALESCE(matricule, ''))) = LOWER(?2) LIMIT 1",
+                rusqlite::params![school_id, mat],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        }
+        .or_else(|| {
+            email.as_ref().and_then(|mail| {
+                tx.query_row(
+                    "SELECT id FROM staff WHERE school_id = ?1 AND LOWER(TRIM(COALESCE(email, ''))) = LOWER(?2) LIMIT 1",
+                    rusqlite::params![school_id, mail],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+        })
+        .or_else(|| {
+            tx.query_row(
+                "SELECT id FROM staff WHERE school_id = ?1 AND LOWER(TRIM(nom)) = LOWER(?2) AND LOWER(TRIM(prenoms)) = LOWER(?3) LIMIT 1",
+                rusqlite::params![school_id, nom, prenoms],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+        let sexe = clean_opt(row.sexe.as_deref());
+        let date_naissance = clean_opt(row.date_naissance.as_deref());
+        let lieu_naissance = clean_opt(row.lieu_naissance.as_deref());
+        let nationalite = clean_opt(row.nationalite.as_deref());
+        let situation_matrimoniale = clean_opt(row.situation_matrimoniale.as_deref());
+        let tel_p = clean_opt(row.telephone_principal.as_deref());
+        let tel_s = clean_opt(row.telephone_secondaire.as_deref());
+        let adresse = clean_opt(row.adresse.as_deref());
+        let type_personnel = clean_opt(row.type_personnel.as_deref());
+        let fonction = clean_opt(row.fonction.as_deref());
+        let statut_pro = clean_opt(row.statut_professionnel.as_deref());
+        let categorie = clean_opt(row.categorie.as_deref());
+        let grade = clean_opt(row.grade.as_deref());
+        let diplome_acad = clean_opt(row.diplome_academique.as_deref());
+        let diplome_pro = clean_opt(row.diplome_professionnel.as_deref());
+        let specialite = clean_opt(row.specialite.as_deref());
+        let date_recrutement = clean_opt(row.date_recrutement.as_deref());
+        let matiere_principale = clean_opt(row.matiere_principale.as_deref());
+        let observations = clean_opt(row.observations.as_deref());
+        let statut_admin = clean_opt(row.statut_administratif.as_deref());
+        let est_actif_int = if row.est_actif.unwrap_or(true) { 1i64 } else { 0i64 };
+        let est_pp_int = if row.est_prof_principal { 1i64 } else { 0i64 };
+        let est_rc_int = if row.est_responsable_classe { 1i64 } else { 0i64 };
+
+        if let Some(staff_id) = existing_id {
+            if !update_duplicates {
+                report.skipped += 1;
+                continue;
+            }
+
+            tx.execute(
+                "UPDATE staff SET
+                    matricule = COALESCE(?1, matricule),
+                    nom = ?2,
+                    prenoms = ?3,
+                    sexe = COALESCE(?4, sexe),
+                    date_naissance = COALESCE(?5, date_naissance),
+                    lieu_naissance = COALESCE(?6, lieu_naissance),
+                    nationalite = COALESCE(?7, nationalite),
+                    situation_matrimoniale = COALESCE(?8, situation_matrimoniale),
+                    nombre_enfants = COALESCE(?9, nombre_enfants),
+                    telephone_principal = COALESCE(?10, telephone_principal),
+                    telephone_secondaire = COALESCE(?11, telephone_secondaire),
+                    email = COALESCE(?12, email),
+                    adresse = COALESCE(?13, adresse),
+                    type_personnel = COALESCE(?14, type_personnel),
+                    fonction = COALESCE(?15, fonction),
+                    statut_professionnel = COALESCE(?16, statut_professionnel),
+                    categorie = COALESCE(?17, categorie),
+                    grade = COALESCE(?18, grade),
+                    diplome_academique = COALESCE(?19, diplome_academique),
+                    diplome_professionnel = COALESCE(?20, diplome_professionnel),
+                    specialite = COALESCE(?21, specialite),
+                    date_recrutement = COALESCE(?22, date_recrutement),
+                    matiere_principale = COALESCE(?23, matiere_principale),
+                    volume_horaire_hebdo = COALESCE(?24, volume_horaire_hebdo),
+                    est_prof_principal = CASE WHEN ?25 = 1 THEN 1 ELSE est_prof_principal END,
+                    est_responsable_classe = CASE WHEN ?26 = 1 THEN 1 ELSE est_responsable_classe END,
+                    statut_administratif = COALESCE(?27, statut_administratif),
+                    est_actif = ?28,
+                    observations = COALESCE(?29, observations),
+                    updated_by = ?30,
+                    updated_at = ?31
+                 WHERE id = ?32 AND school_id = ?33",
+                rusqlite::params![
+                    matricule,
+                    nom,
+                    prenoms,
+                    sexe,
+                    date_naissance,
+                    lieu_naissance,
+                    nationalite,
+                    situation_matrimoniale,
+                    row.nombre_enfants,
+                    tel_p,
+                    tel_s,
+                    email,
+                    adresse,
+                    type_personnel,
+                    fonction,
+                    statut_pro,
+                    categorie,
+                    grade,
+                    diplome_acad,
+                    diplome_pro,
+                    specialite,
+                    date_recrutement,
+                    matiere_principale,
+                    row.volume_horaire_hebdo,
+                    est_pp_int,
+                    est_rc_int,
+                    statut_admin,
+                    est_actif_int,
+                    observations,
+                    caller.user_id,
+                    now,
+                    staff_id,
+                    school_id,
+                ],
+            )
+            .map_err(|e| format!("Erreur mise à jour personnel : {}", e))?;
+
+            enqueue_entity(&tx, "staff", school_id, &staff_id);
+            report.updated += 1;
+        } else {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let final_matricule = match matricule {
+                Some(m) => m,
+                None => next_staff_matricule(&tx, school_id, &mut matricule_counter),
+            };
+            let final_statut = statut_admin.unwrap_or_else(|| "Actif".to_string());
+
+            tx.execute(
+                "INSERT INTO staff (
+                    id, school_id, matricule, nom, prenoms, sexe, date_naissance, lieu_naissance,
+                    nationalite, situation_matrimoniale, nombre_enfants,
+                    telephone_principal, telephone_secondaire, email, adresse,
+                    type_personnel, fonction, statut_professionnel, categorie, grade,
+                    diplome_academique, diplome_professionnel, specialite, date_recrutement,
+                    matiere_principale, volume_horaire_hebdo, est_prof_principal, est_responsable_classe,
+                    statut_administratif, est_actif, observations, created_by, updated_by, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24,
+                    ?25, ?26, ?27, ?28,
+                    ?29, ?30, ?31, ?32, ?32, ?33, ?33
+                 )",
+                rusqlite::params![
+                    new_id,
+                    school_id,
+                    final_matricule,
+                    nom,
+                    prenoms,
+                    sexe,
+                    date_naissance,
+                    lieu_naissance,
+                    nationalite,
+                    situation_matrimoniale,
+                    row.nombre_enfants,
+                    tel_p,
+                    tel_s,
+                    email,
+                    adresse,
+                    type_personnel,
+                    fonction,
+                    statut_pro,
+                    categorie,
+                    grade,
+                    diplome_acad,
+                    diplome_pro,
+                    specialite,
+                    date_recrutement,
+                    matiere_principale,
+                    row.volume_horaire_hebdo,
+                    est_pp_int,
+                    est_rc_int,
+                    final_statut,
+                    est_actif_int,
+                    observations,
+                    caller.user_id,
+                    now,
+                ],
+            )
+            .map_err(|e| format!("Erreur insertion personnel : {}", e))?;
+
+            enqueue_entity(&tx, "staff", school_id, &new_id);
+            report.created += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Erreur validation transaction import personnel : {}", e))?;
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn import_staff_batch(
+    school_id: String,
+    rows: Vec<StaffImportRow>,
+    duplicate_mode: String,
+    state: State<'_, DbState>,
+) -> Result<BatchImportReport, String> {
+    let mut conn = state
+        .0
+        .lock()
+        .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
+    import_staff_batch_conn(&mut conn, &school_id, &rows, &duplicate_mode)
+}
+
+fn find_or_create_section(
+    tx: &rusqlite::Transaction<'_>,
+    school_id: &str,
+    section_name: &str,
+    now: &str,
+    sections_created: &mut usize,
+) -> Result<String, String> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT id FROM sections WHERE school_id = ?1 AND LOWER(TRIM(name)) = LOWER(TRIM(?2)) LIMIT 1",
+            rusqlite::params![school_id, section_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO sections (id, school_id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+        rusqlite::params![id, school_id, section_name.trim(), now],
+    )
+    .map_err(|e| format!("Erreur création section : {}", e))?;
+    enqueue_entity(tx, "sections", school_id, &id);
+    *sections_created += 1;
+    Ok(id)
+}
+
+fn find_or_create_level(
+    tx: &rusqlite::Transaction<'_>,
+    school_id: &str,
+    section_name: Option<&str>,
+    level_name: &str,
+    now: &str,
+    sections_created: &mut usize,
+    levels_created: &mut usize,
+) -> Result<String, String> {
+    let resolved_section_id = match section_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sec) => Some(find_or_create_section(tx, school_id, sec, now, sections_created)?),
+        None => None,
+    };
+
+    let existing: Option<String> = if let Some(ref sec_id) = resolved_section_id {
+        tx.query_row(
+            "SELECT id FROM levels WHERE school_id = ?1 AND section_id = ?2 AND LOWER(TRIM(name)) = LOWER(TRIM(?3)) LIMIT 1",
+            rusqlite::params![school_id, sec_id, level_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    } else {
+        tx.query_row(
+            "SELECT id FROM levels WHERE school_id = ?1 AND LOWER(TRIM(name)) = LOWER(TRIM(?2)) LIMIT 1",
+            rusqlite::params![school_id, level_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    };
+
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+
+    let sec_id = match resolved_section_id {
+        Some(id) => id,
+        None => find_or_create_section(tx, school_id, "Général", now, sections_created)?,
+    };
+
+    let next_order: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(level_order), 0) + 1 FROM levels WHERE school_id = ?1",
+            rusqlite::params![school_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO levels (id, school_id, section_id, name, level_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+        rusqlite::params![id, school_id, sec_id, level_name.trim(), next_order, now],
+    )
+    .map_err(|e| format!("Erreur création niveau : {}", e))?;
+    enqueue_entity(tx, "levels", school_id, &id);
+    *levels_created += 1;
+    Ok(id)
+}
+
+fn find_or_create_series(
+    tx: &rusqlite::Transaction<'_>,
+    school_id: &str,
+    level_id: &str,
+    series_name: &str,
+    now: &str,
+    series_created: &mut usize,
+) -> Result<String, String> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT id FROM series WHERE school_id = ?1 AND level_id = ?2 AND LOWER(TRIM(name)) = LOWER(TRIM(?3)) LIMIT 1",
+            rusqlite::params![school_id, level_id, series_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO series (id, school_id, level_id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        rusqlite::params![id, school_id, level_id, series_name.trim(), now],
+    )
+    .map_err(|e| format!("Erreur création série : {}", e))?;
+    enqueue_entity(tx, "series", school_id, &id);
+    *series_created += 1;
+    Ok(id)
+}
+
+pub fn import_classes_batch_conn(
+    conn: &mut rusqlite::Connection,
+    school_id: &str,
+    academic_year_id: &str,
+    rows: &[ClassImportRow],
+    duplicate_mode: &str,
+) -> Result<BatchImportReport, String> {
+    crate::auth_guard::authorize(conn, school_id, &["DIRECTION"])?;
+    ensure_year_is_open(conn, school_id, academic_year_id)?;
+    let update_duplicates = duplicate_mode.trim().eq_ignore_ascii_case("update");
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Impossible de démarrer la transaction d'import classes : {}", e))?;
+
+    let mut report = BatchImportReport::default();
+
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for row in rows {
+        let name = row.name.trim().to_string();
+        if name.is_empty() {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label: format!("Ligne {}", row.row_number),
+                reason: "Nom de classe obligatoire manquant.".to_string(),
+            });
+            continue;
+        }
+
+        let section_name = clean_opt(row.section_name.as_deref());
+        let level_name = clean_opt(row.level_name.as_deref());
+        let series_name = clean_opt(row.series_name.as_deref());
+        let teacher_ref = clean_opt(row.homeroom_teacher_ref.as_deref());
+
+        if series_name.is_some() && level_name.is_none() {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label: name,
+                reason: "Une série nécessite qu'un niveau soit renseigné.".to_string(),
+            });
+            continue;
+        }
+
+        let homeroom_teacher_id: Option<String> = if let Some(ref tref) = teacher_ref {
+            let found = find_staff_id_by_ref(&tx, school_id, tref)?;
+            if found.is_none() {
+                report.errors.push(ImportRowError {
+                    row_number: row.row_number,
+                    label: name,
+                    reason: format!("Professeur titulaire introuvable : '{}'.", tref),
+                });
+                continue;
+            }
+            found
+        } else {
+            None
+        };
+
+        let level_id: Option<String> = if let Some(ref lvl) = level_name {
+            Some(find_or_create_level(
+                &tx,
+                school_id,
+                section_name.as_deref(),
+                lvl,
+                &now,
+                &mut report.sections_created,
+                &mut report.levels_created,
+            )?)
+        } else {
+            if let Some(ref sec) = section_name {
+                let _ = find_or_create_section(&tx, school_id, sec, &now, &mut report.sections_created)?;
+            }
+            None
+        };
+
+        let series_id: Option<String> = match (&series_name, &level_id) {
+            (Some(ser), Some(lvl_id)) => Some(find_or_create_series(
+                &tx,
+                school_id,
+                lvl_id,
+                ser,
+                &now,
+                &mut report.series_created,
+            )?),
+            _ => None,
+        };
+
+        let existing_class_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM classes WHERE school_id = ?1 AND academic_year_id = ?2 AND LOWER(TRIM(name)) = LOWER(TRIM(?3)) LIMIT 1",
+                rusqlite::params![school_id, academic_year_id, name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(cls_id) = existing_class_id {
+            if !update_duplicates {
+                report.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "UPDATE classes SET
+                    level = COALESCE(?1, level),
+                    level_id = COALESCE(?2, level_id),
+                    series_id = COALESCE(?3, series_id),
+                    homeroom_teacher_id = COALESCE(?4, homeroom_teacher_id)
+                 WHERE id = ?5 AND school_id = ?6",
+                rusqlite::params![
+                    level_name,
+                    level_id,
+                    series_id,
+                    homeroom_teacher_id,
+                    cls_id,
+                    school_id
+                ],
+            )
+            .map_err(|e| format!("Erreur mise à jour classe : {}", e))?;
+            enqueue_entity(&tx, "classes", school_id, &cls_id);
+            report.updated += 1;
+        } else {
+            let cls_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO classes (id, school_id, academic_year_id, name, level, level_id, series_id, homeroom_teacher_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    cls_id,
+                    school_id,
+                    academic_year_id,
+                    name,
+                    level_name,
+                    level_id,
+                    series_id,
+                    homeroom_teacher_id
+                ],
+            )
+            .map_err(|e| format!("Erreur insertion classe : {}", e))?;
+            enqueue_entity(&tx, "classes", school_id, &cls_id);
+            report.created += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Erreur validation transaction import classes : {}", e))?;
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn import_classes_batch(
+    school_id: String,
+    academic_year_id: String,
+    rows: Vec<ClassImportRow>,
+    duplicate_mode: String,
+    state: State<'_, DbState>,
+) -> Result<BatchImportReport, String> {
+    let mut conn = state
+        .0
+        .lock()
+        .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
+    import_classes_batch_conn(&mut conn, &school_id, &academic_year_id, &rows, &duplicate_mode)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubjectImportRow {
+    pub row_number: usize,
+    pub subject_name: String,
+    pub subject_code: Option<String>,
+    pub class_name: String,
+    pub coefficient: f64,
+    pub weekly_hours: Option<f64>,
+    pub subject_type: Option<String>,
+    pub is_mandatory: Option<bool>,
+    pub teacher_ref: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StudentImportRow {
+    pub row_number: usize,
+    pub matricule: Option<String>,
+    pub last_name: String,
+    pub first_name: String,
+    pub gender: Option<String>,
+    pub birth_date: Option<String>,
+    pub birth_place: Option<String>,
+    pub class_name: String,
+    pub enrollment_type: Option<String>,
+    pub address: Option<String>,
+    pub phone: Option<String>,
+    pub parent_name: Option<String>,
+    pub parent_phone: Option<String>,
+    pub parent_email: Option<String>,
+    pub blood_type: Option<String>,
+    pub medical_notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StudentExportRow {
+    pub id: String,
+    pub student_id: String,
+    pub class_id: Option<String>,
+    pub class_name: Option<String>,
+    pub matricule: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub birth_date: Option<String>,
+    pub birth_place: Option<String>,
+    pub gender: Option<String>,
+    pub address: Option<String>,
+    pub phone: Option<String>,
+    pub parent_name: Option<String>,
+    pub parent_phone: Option<String>,
+    pub parent_email: Option<String>,
+    pub blood_type: Option<String>,
+    pub medical_notes: Option<String>,
+    pub enrollment_type: Option<String>,
+}
+
+fn next_subject_code(tx: &rusqlite::Transaction<'_>, school_id: &str, name: &str) -> String {
+    let base: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect::<String>()
+        .to_uppercase();
+    let prefix = if base.is_empty() { "MAT".to_string() } else { base };
+    for idx in 1..10_000 {
+        let candidate = if idx == 1 {
+            prefix.clone()
+        } else {
+            format!("{}-{}", prefix, idx)
+        };
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM subjects WHERE school_id = ?1 AND LOWER(COALESCE(code, '')) = LOWER(?2)",
+                rusqlite::params![school_id, candidate],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return candidate;
+        }
+    }
+    uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+}
+
+pub fn get_all_class_subjects_conn(
+    conn: &rusqlite::Connection,
+    school_id: &str,
+    academic_year_id: &str,
+) -> Result<Vec<crate::models::ClassSubject>, String> {
+    crate::auth_guard::authorize(
+        conn,
+        school_id,
+        &["DIRECTION", "SECRETAIRE", "PROFESSEUR"],
+    )?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT cs.id, cs.school_id, cs.academic_year_id, cs.class_id, cs.subject_id,
+                cs.teacher_id, cs.coefficient,
+                s.name, s.code, c.name,
+                (st.prenoms || ' ' || st.nom),
+                cs.weekly_hours, cs.subject_type, cs.is_mandatory, cs.order_index, cs.color_icon
+             FROM class_subjects cs
+             JOIN subjects s ON cs.subject_id = s.id
+             JOIN classes c ON cs.class_id = c.id
+             LEFT JOIN staff st ON cs.teacher_id = st.id AND st.school_id = cs.school_id
+             WHERE cs.school_id = ?1 AND cs.academic_year_id = ?2
+             ORDER BY c.name, s.name",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(rusqlite::params![school_id, academic_year_id], |row| {
+            let is_mandatory_int: Option<i64> = row.get(13)?;
+            Ok(crate::models::ClassSubject {
+                id: row.get(0)?,
+                school_id: row.get(1)?,
+                academic_year_id: row.get(2)?,
+                class_id: row.get(3)?,
+                subject_id: row.get(4)?,
+                teacher_id: row.get(5)?,
+                coefficient: row.get(6)?,
+                subject_name: row.get(7)?,
+                subject_code: row.get(8)?,
+                class_name: row.get(9)?,
+                teacher_name: row.get(10)?,
+                weekly_hours: row.get(11)?,
+                subject_type: row.get(12)?,
+                is_mandatory: is_mandatory_int.map(|v| v != 0),
+                order_index: row.get(14)?,
+                color_icon: row.get(15)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut res = Vec::new();
+    for r in rows {
+        res.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn get_all_class_subjects(
+    school_id: String,
+    academic_year_id: String,
+    state: State<'_, DbState>,
+) -> Result<Vec<crate::models::ClassSubject>, String> {
+    let conn = state.0.lock().map_err(|_| "Base verrouillée".to_string())?;
+    get_all_class_subjects_conn(&conn, &school_id, &academic_year_id)
+}
+
+pub fn import_subjects_batch_conn(
+    conn: &mut rusqlite::Connection,
+    school_id: &str,
+    academic_year_id: &str,
+    rows: &[SubjectImportRow],
+    duplicate_mode: &str,
+) -> Result<BatchImportReport, String> {
+    crate::auth_guard::authorize(conn, school_id, &["DIRECTION"])?;
+    ensure_year_is_open(conn, school_id, academic_year_id)?;
+    let update_duplicates = duplicate_mode.trim().eq_ignore_ascii_case("update");
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Impossible de démarrer la transaction d'import matières : {}", e))?;
+
+    let mut report = BatchImportReport::default();
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for row in rows {
+        let subject_name = row.subject_name.trim().to_string();
+        let class_name = row.class_name.trim().to_string();
+        let label = format!("{} / {}", subject_name, class_name);
+
+        if subject_name.is_empty() || class_name.is_empty() {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label,
+                reason: "Matière et classe obligatoires.".to_string(),
+            });
+            continue;
+        }
+        if !row.coefficient.is_finite() || row.coefficient <= 0.0 {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label,
+                reason: "Coefficient invalide (doit être > 0).".to_string(),
+            });
+            continue;
+        }
+
+        let class_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM classes WHERE school_id = ?1 AND academic_year_id = ?2 AND LOWER(TRIM(name)) = LOWER(TRIM(?3)) LIMIT 1",
+                rusqlite::params![school_id, academic_year_id, class_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(class_id) = class_id else {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label,
+                reason: format!("Classe introuvable pour l'année sélectionnée : '{}'.", class_name),
+            });
+            continue;
+        };
+
+        let teacher_ref = clean_opt(row.teacher_ref.as_deref());
+        let teacher_id: Option<String> = if let Some(ref tref) = teacher_ref {
+            let found = find_staff_id_by_ref(&tx, school_id, tref)?;
+            if found.is_none() {
+                report.errors.push(ImportRowError {
+                    row_number: row.row_number,
+                    label,
+                    reason: format!("Professeur introuvable : '{}'.", tref),
+                });
+                continue;
+            }
+            found
+        } else {
+            None
+        };
+
+        let requested_code = clean_opt(row.subject_code.as_deref());
+        let color = clean_opt(row.color.as_deref());
+
+        let existing_subject: Option<String> = tx
+            .query_row(
+                "SELECT id FROM subjects
+                 WHERE school_id = ?1
+                   AND (LOWER(TRIM(name)) = LOWER(TRIM(?2))
+                     OR (?3 IS NOT NULL AND LOWER(TRIM(COALESCE(code, ''))) = LOWER(TRIM(?3))))
+                 LIMIT 1",
+                rusqlite::params![school_id, subject_name, requested_code],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let subject_id = if let Some(sid) = existing_subject {
+            sid
+        } else {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let final_code = requested_code.unwrap_or_else(|| next_subject_code(&tx, school_id, &subject_name));
+            tx.execute(
+                "INSERT INTO subjects (id, school_id, name, code, color, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                rusqlite::params![sid, school_id, subject_name, final_code, color, now],
+            )
+            .map_err(|e| format!("Erreur création matière : {}", e))?;
+            enqueue_entity(&tx, "subjects", school_id, &sid);
+            report.subjects_created += 1;
+            sid
+        };
+
+        let subject_type = clean_opt(row.subject_type.as_deref());
+        let is_mandatory_int = if row.is_mandatory.unwrap_or(true) { 1i64 } else { 0i64 };
+
+        let existing_cs_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM class_subjects WHERE academic_year_id = ?1 AND class_id = ?2 AND subject_id = ?3 LIMIT 1",
+                rusqlite::params![academic_year_id, class_id, subject_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let cs_id = if let Some(existing_id) = existing_cs_id {
+            if !update_duplicates {
+                report.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "UPDATE class_subjects SET
+                    coefficient = ?1,
+                    teacher_id = COALESCE(?2, teacher_id),
+                    weekly_hours = COALESCE(?3, weekly_hours),
+                    subject_type = COALESCE(?4, subject_type),
+                    is_mandatory = ?5,
+                    updated_at = ?6
+                 WHERE id = ?7 AND school_id = ?8",
+                rusqlite::params![
+                    row.coefficient,
+                    teacher_id,
+                    row.weekly_hours,
+                    subject_type,
+                    is_mandatory_int,
+                    now,
+                    existing_id,
+                    school_id
+                ],
+            )
+            .map_err(|e| format!("Erreur mise à jour coefficient : {}", e))?;
+            enqueue_entity(&tx, "class_subjects", school_id, &existing_id);
+            report.updated += 1;
+            existing_id
+        } else {
+            let new_cs_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO class_subjects (id, school_id, academic_year_id, class_id, subject_id, teacher_id, coefficient, weekly_hours, subject_type, is_mandatory, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                rusqlite::params![
+                    new_cs_id,
+                    school_id,
+                    academic_year_id,
+                    class_id,
+                    subject_id,
+                    teacher_id,
+                    row.coefficient,
+                    row.weekly_hours,
+                    subject_type,
+                    is_mandatory_int,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erreur affectation matière/classe : {}", e))?;
+            enqueue_entity(&tx, "class_subjects", school_id, &new_cs_id);
+            report.created += 1;
+            new_cs_id
+        };
+
+        if let Some(ref tid) = teacher_id {
+            let ta_exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM teacher_assignments WHERE school_id = ?1 AND academic_year_id = ?2 AND teacher_id = ?3 AND class_subject_id = ?4",
+                    rusqlite::params![school_id, academic_year_id, tid, cs_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if ta_exists == 0 {
+                let ta_id = uuid::Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO teacher_assignments (id, school_id, academic_year_id, teacher_id, class_subject_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    rusqlite::params![ta_id, school_id, academic_year_id, tid, cs_id, now],
+                )
+                .map_err(|e| format!("Erreur affectation enseignant : {}", e))?;
+                enqueue_entity(&tx, "teacher_assignments", school_id, &ta_id);
+            }
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Erreur validation transaction import matières : {}", e))?;
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn import_subjects_batch(
+    school_id: String,
+    academic_year_id: String,
+    rows: Vec<SubjectImportRow>,
+    duplicate_mode: String,
+    state: State<'_, DbState>,
+) -> Result<BatchImportReport, String> {
+    let mut conn = state
+        .0
+        .lock()
+        .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
+    import_subjects_batch_conn(&mut conn, &school_id, &academic_year_id, &rows, &duplicate_mode)
+}
+
+pub fn get_students_export_conn(
+    conn: &rusqlite::Connection,
+    school_id: &str,
+    academic_year_id: &str,
+) -> Result<Vec<StudentExportRow>, String> {
+    crate::auth_guard::authorize(
+        conn,
+        school_id,
+        &["DIRECTION", "SECRETAIRE", "COMPTABLE", "PROFESSEUR"],
+    )?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.student_id, e.class_id, c.name,
+                    s.matricule, s.first_name, s.last_name, s.birth_date, s.birth_place,
+                    s.gender, s.address, s.phone, s.parent_name, s.parent_phone,
+                    s.parent_email, s.blood_type, s.medical_notes, e.enrollment_type
+             FROM enrollments e
+             JOIN students s ON e.student_id = s.id
+             LEFT JOIN classes c ON e.class_id = c.id
+             WHERE e.school_id = ?1 AND e.academic_year_id = ?2
+             ORDER BY c.name ASC, s.last_name ASC, s.first_name ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(rusqlite::params![school_id, academic_year_id], |row| {
+            Ok(StudentExportRow {
+                id: row.get(0)?,
+                student_id: row.get(1)?,
+                class_id: row.get(2)?,
+                class_name: row.get(3)?,
+                matricule: row.get(4)?,
+                first_name: row.get(5)?,
+                last_name: row.get(6)?,
+                birth_date: row.get(7)?,
+                birth_place: row.get(8)?,
+                gender: row.get(9)?,
+                address: row.get(10)?,
+                phone: row.get(11)?,
+                parent_name: row.get(12)?,
+                parent_phone: row.get(13)?,
+                parent_email: row.get(14)?,
+                blood_type: row.get(15)?,
+                medical_notes: row.get(16)?,
+                enrollment_type: row.get(17)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut res = Vec::new();
+    for r in rows {
+        res.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn get_students_export(
+    school_id: String,
+    academic_year_id: String,
+    state: State<'_, DbState>,
+) -> Result<Vec<StudentExportRow>, String> {
+    let conn = state.0.lock().map_err(|_| "Base verrouillée".to_string())?;
+    get_students_export_conn(&conn, &school_id, &academic_year_id)
+}
+
+fn next_student_matricule(
+    tx: &rusqlite::Transaction<'_>,
+    school_id: &str,
+    counter: &mut i64,
+) -> String {
+    loop {
+        *counter += 1;
+        let candidate = format!("EL-{:04}", *counter);
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM students WHERE school_id = ?1 AND LOWER(COALESCE(matricule, '')) = LOWER(?2)",
+                rusqlite::params![school_id, candidate],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return candidate;
+        }
+    }
+}
+
+pub fn import_students_batch_conn(
+    conn: &mut rusqlite::Connection,
+    school_id: &str,
+    academic_year_id: &str,
+    rows: &[StudentImportRow],
+    duplicate_mode: &str,
+) -> Result<BatchImportReport, String> {
+    crate::auth_guard::authorize(conn, school_id, &["DIRECTION"])?;
+    ensure_year_is_open(conn, school_id, academic_year_id)?;
+    let update_duplicates = duplicate_mode.trim().eq_ignore_ascii_case("update");
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Impossible de démarrer la transaction d'import élèves : {}", e))?;
+
+    let mut report = BatchImportReport::default();
+    let mut matricule_counter: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM students WHERE school_id = ?1",
+            rusqlite::params![school_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for row in rows {
+        let last_name = row.last_name.trim().to_string();
+        let first_name = row.first_name.trim().to_string();
+        let class_name = row.class_name.trim().to_string();
+        let label = format!("{} {}", last_name, first_name).trim().to_string();
+
+        if last_name.is_empty() || first_name.is_empty() || class_name.is_empty() {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label: if label.is_empty() {
+                    format!("Ligne {}", row.row_number)
+                } else {
+                    label
+                },
+                reason: "Nom, prénoms et classe obligatoires.".to_string(),
+            });
+            continue;
+        }
+
+        let class_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM classes WHERE school_id = ?1 AND academic_year_id = ?2 AND LOWER(TRIM(name)) = LOWER(TRIM(?3)) LIMIT 1",
+                rusqlite::params![school_id, academic_year_id, class_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(class_id) = class_id else {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label,
+                reason: format!("Classe introuvable pour l'année sélectionnée : '{}'.", class_name),
+            });
+            continue;
+        };
+
+        let matricule = clean_opt(row.matricule.as_deref());
+        let gender = clean_opt(row.gender.as_deref());
+        let birth_date = clean_opt(row.birth_date.as_deref());
+        let birth_place = clean_opt(row.birth_place.as_deref());
+        let address = clean_opt(row.address.as_deref());
+        let phone = clean_opt(row.phone.as_deref());
+        let parent_name = clean_opt(row.parent_name.as_deref());
+        let parent_phone = clean_opt(row.parent_phone.as_deref());
+        let parent_email = clean_opt(row.parent_email.as_deref());
+        let blood_type = clean_opt(row.blood_type.as_deref());
+        let medical_notes = clean_opt(row.medical_notes.as_deref());
+        let enrollment_type = clean_opt(row.enrollment_type.as_deref()).unwrap_or_else(|| "NEW".to_string());
+
+        let existing_student_id: Option<String> = if let Some(ref mat) = matricule {
+            tx.query_row(
+                "SELECT id FROM students WHERE school_id = ?1 AND LOWER(TRIM(COALESCE(matricule, ''))) = LOWER(?2) LIMIT 1",
+                rusqlite::params![school_id, mat],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        }
+        .or_else(|| {
+            let bdate = birth_date.as_deref().unwrap_or("");
+            tx.query_row(
+                "SELECT id FROM students
+                 WHERE school_id = ?1
+                   AND LOWER(TRIM(last_name)) = LOWER(?2)
+                   AND LOWER(TRIM(first_name)) = LOWER(?3)
+                   AND COALESCE(TRIM(birth_date), '') = ?4
+                 LIMIT 1",
+                rusqlite::params![school_id, last_name, first_name, bdate],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+        let (student_id, student_was_created, student_was_updated) = if let Some(sid) = existing_student_id {
+            if update_duplicates {
+                tx.execute(
+                    "UPDATE students SET
+                        matricule = COALESCE(?1, matricule),
+                        first_name = ?2,
+                        last_name = ?3,
+                        birth_date = COALESCE(?4, birth_date),
+                        birth_place = COALESCE(?5, birth_place),
+                        gender = COALESCE(?6, gender),
+                        address = COALESCE(?7, address),
+                        phone = COALESCE(?8, phone),
+                        parent_name = COALESCE(?9, parent_name),
+                        parent_phone = COALESCE(?10, parent_phone),
+                        parent_email = COALESCE(?11, parent_email),
+                        blood_type = COALESCE(?12, blood_type),
+                        medical_notes = COALESCE(?13, medical_notes)
+                     WHERE id = ?14 AND school_id = ?15",
+                    rusqlite::params![
+                        matricule,
+                        first_name,
+                        last_name,
+                        birth_date,
+                        birth_place,
+                        gender,
+                        address,
+                        phone,
+                        parent_name,
+                        parent_phone,
+                        parent_email,
+                        blood_type,
+                        medical_notes,
+                        sid,
+                        school_id
+                    ],
+                )
+                .map_err(|e| format!("Erreur mise à jour élève : {}", e))?;
+                enqueue_entity(&tx, "students", school_id, &sid);
+                (sid, false, true)
+            } else {
+                (sid, false, false)
+            }
+        } else {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let final_matricule = match matricule {
+                Some(m) => m,
+                None => next_student_matricule(&tx, school_id, &mut matricule_counter),
+            };
+            tx.execute(
+                "INSERT INTO students (
+                    id, school_id, first_name, last_name, birth_date, birth_place,
+                    gender, matricule, address, phone, parent_name, parent_phone,
+                    parent_email, blood_type, medical_notes, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                rusqlite::params![
+                    sid,
+                    school_id,
+                    first_name,
+                    last_name,
+                    birth_date,
+                    birth_place,
+                    gender,
+                    final_matricule,
+                    address,
+                    phone,
+                    parent_name,
+                    parent_phone,
+                    parent_email,
+                    blood_type,
+                    medical_notes,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erreur création élève : {}", e))?;
+            enqueue_entity(&tx, "students", school_id, &sid);
+            (sid, true, false)
+        };
+
+        let existing_enrollment_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM enrollments WHERE school_id = ?1 AND academic_year_id = ?2 AND student_id = ?3 LIMIT 1",
+                rusqlite::params![school_id, academic_year_id, student_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(enr_id) = existing_enrollment_id {
+            if !update_duplicates {
+                if !student_was_created && !student_was_updated {
+                    report.skipped += 1;
+                } else {
+                    report.updated += 1;
+                }
+                continue;
+            }
+            tx.execute(
+                "UPDATE enrollments SET class_id = ?1, enrollment_type = ?2, status = 'ACTIVE', updated_at = ?3
+                 WHERE id = ?4 AND school_id = ?5",
+                rusqlite::params![class_id, enrollment_type, now, enr_id, school_id],
+            )
+            .map_err(|e| format!("Erreur mise à jour inscription : {}", e))?;
+            enqueue_entity(&tx, "enrollments", school_id, &enr_id);
+            if student_was_created {
+                report.created += 1;
+            } else {
+                report.updated += 1;
+            }
+        } else {
+            let enr_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO enrollments (id, school_id, academic_year_id, student_id, class_id, enrollment_type, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ACTIVE', ?7, ?7)",
+                rusqlite::params![
+                    enr_id,
+                    school_id,
+                    academic_year_id,
+                    student_id,
+                    class_id,
+                    enrollment_type,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erreur création inscription : {}", e))?;
+            enqueue_entity(&tx, "enrollments", school_id, &enr_id);
+
+            let hist_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO enrollment_history (id, enrollment_id, student_id, academic_year_id, reason, changed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    hist_id,
+                    enr_id,
+                    student_id,
+                    academic_year_id,
+                    enrollment_type,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erreur création historique inscription : {}", e))?;
+
+            let hist_payload = serde_json::json!({
+                "id": hist_id,
+                "enrollment_id": enr_id,
+                "student_id": student_id,
+                "academic_year_id": academic_year_id,
+                "reason": enrollment_type,
+                "changed_at": now
+            });
+            record_mutation(&tx, school_id, "enrollment_history", &hist_id, "INSERT", &hist_payload)?;
+
+            report.enrollments_created += 1;
+            if student_was_created {
+                report.created += 1;
+            } else {
+                report.updated += 1;
+            }
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Erreur validation transaction import élèves : {}", e))?;
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn import_students_batch(
+    school_id: String,
+    academic_year_id: String,
+    rows: Vec<StudentImportRow>,
+    duplicate_mode: String,
+    state: State<'_, DbState>,
+) -> Result<BatchImportReport, String> {
+    let mut conn = state
+        .0
+        .lock()
+        .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
+    import_students_batch_conn(&mut conn, &school_id, &academic_year_id, &rows, &duplicate_mode)
+}
+
 // Les opérations Auth admin (création / suppression / liste / MAJ)
 // passent par des Edge Functions Supabase authentifiées.
 // La clé service_role ne doit jamais être lue par ce binaire.
@@ -13937,5 +15343,506 @@ mod class_statistics_tests {
             .unwrap();
         assert_eq!(grades, 0);
         assert_eq!(mutations, 0);
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn setup_import_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO schools (id, name, short_name) VALUES ('school-imp', 'Collège Orion', 'ORION')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO academic_years (id, school_id, name, status, is_current)
+             VALUES ('ay-imp', 'school-imp', '2026-2027', 'ACTIVE', 1)",
+            [],
+        )
+        .unwrap();
+        crate::commands::set_test_license_public_key_pem(Some(
+            crate::test_keys::TEST_RSA_PUBLIC_KEY_A,
+        ));
+        crate::commands::set_test_device_identifier(Some("device-test"));
+        let now = chrono::Utc::now();
+        let starts = (now - chrono::Duration::days(1)).to_rfc3339();
+        let expires = (now + chrono::Duration::days(30)).to_rfc3339();
+        let iat = now.timestamp();
+        let claims = crate::commands::LicenseClaims {
+            iss: "orion-license".to_string(),
+            sub: "lic-imp".to_string(),
+            license_id: "lic-imp".to_string(),
+            school_id: "school-imp".to_string(),
+            license_key: "ORION-TEST-IMP".to_string(),
+            status: "ACTIVE".to_string(),
+            starts_at: Some(starts.clone()),
+            expires_at: Some(expires.clone()),
+            is_current: true,
+            max_devices: 5,
+            device_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            device_identifier: "device-test".to_string(),
+            jti: Some("jti-imp".to_string()),
+            iat,
+            exp: iat + 7 * 24 * 60 * 60,
+        };
+        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(
+            crate::test_keys::TEST_RSA_PRIVATE_KEY_A.as_bytes(),
+        )
+        .unwrap();
+        let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        conn.execute(
+            "INSERT INTO licenses (id, school_id, license_key, status, starts_at, expires_at, max_devices, is_current, signed_token)
+             VALUES ('lic-imp', 'school-imp', 'ORION-TEST-IMP', 'ACTIVE', ?1, ?2, 5, 1, ?3)",
+            rusqlite::params![starts, expires, token],
+        )
+        .unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO users (id, email, status) VALUES
+                 ('u-dir-imp', 'dir@imp.tg', 'ACTIVE'),
+                 ('u-prof-imp', 'prof@imp.tg', 'ACTIVE');
+             INSERT INTO user_roles (id, user_id, school_id, role_id) VALUES
+                 ('ur-dir-imp', 'u-dir-imp', 'school-imp', 'role_dir'),
+                 ('ur-prof-imp', 'u-prof-imp', 'school-imp', 'role_prof');",
+        )
+        .unwrap();
+        crate::auth_guard::establish_local_session(&conn, "u-dir-imp", "school-imp").unwrap();
+        conn
+    }
+
+    fn sample_staff_row(row_number: usize, nom: &str, prenoms: &str, matricule: Option<&str>) -> StaffImportRow {
+        StaffImportRow {
+            row_number,
+            matricule: matricule.map(str::to_string),
+            nom: nom.to_string(),
+            prenoms: prenoms.to_string(),
+            sexe: Some("M".to_string()),
+            date_naissance: Some("1985-04-12".to_string()),
+            lieu_naissance: Some("Lomé".to_string()),
+            nationalite: Some("Togolaise".to_string()),
+            situation_matrimoniale: None,
+            nombre_enfants: Some(2),
+            telephone_principal: Some("0022890112233".to_string()),
+            telephone_secondaire: None,
+            email: Some(format!("{}@imp.tg", prenoms.to_lowercase())),
+            adresse: None,
+            type_personnel: Some("Enseignant".to_string()),
+            fonction: Some("Professeur".to_string()),
+            statut_professionnel: None,
+            categorie: None,
+            grade: None,
+            diplome_academique: None,
+            diplome_professionnel: None,
+            specialite: None,
+            date_recrutement: None,
+            matiere_principale: Some("Mathématiques".to_string()),
+            volume_horaire_hebdo: Some(18.0),
+            est_prof_principal: true,
+            est_responsable_classe: false,
+            statut_administratif: Some("Actif".to_string()),
+            est_actif: Some(true),
+            observations: None,
+        }
+    }
+
+    #[test]
+    fn test_import_staff_batch_rbac_create_skip_and_update() {
+        let _guard = crate::auth_guard::lock_test_session();
+        let mut conn = setup_import_db();
+
+        // 1. Un PROFESSEUR ne peut pas importer en masse
+        crate::auth_guard::establish_local_session(&conn, "u-prof-imp", "school-imp").unwrap();
+        let forbidden = import_staff_batch_conn(
+            &mut conn,
+            "school-imp",
+            &[sample_staff_row(2, "Mensah", "Koffi", None)],
+            "skip",
+        );
+        assert!(forbidden.is_err());
+
+        // 2. DIRECTION importe 2 fiches (1 avec auto-matricule, 1 explicite)
+        crate::auth_guard::establish_local_session(&conn, "u-dir-imp", "school-imp").unwrap();
+        let rep1 = import_staff_batch_conn(
+            &mut conn,
+            "school-imp",
+            &[
+                sample_staff_row(2, "Mensah", "Koffi", None),
+                sample_staff_row(3, "Adjo", "Amina", Some("PER-0099")),
+            ],
+            "skip",
+        )
+        .unwrap();
+        assert_eq!(rep1.created, 2);
+        assert_eq!(rep1.updated, 0);
+        assert_eq!(rep1.errors.len(), 0);
+
+        let mat1: String = conn
+            .query_row("SELECT matricule FROM staff WHERE nom = 'Mensah'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mat1, "PER-0001");
+
+        // 3. Ré-import en mode skip -> ignoré ; en mode update -> mis à jour et ré-enqueué
+        let rep_skip = import_staff_batch_conn(
+            &mut conn,
+            "school-imp",
+            &[sample_staff_row(2, "Mensah", "Koffi", Some("PER-0001"))],
+            "skip",
+        )
+        .unwrap();
+        assert_eq!(rep_skip.skipped, 1);
+
+        let mut updated_row = sample_staff_row(2, "Mensah", "Koffi", Some("PER-0001"));
+        updated_row.fonction = Some("Censeur".to_string());
+        let rep_upd = import_staff_batch_conn(&mut conn, "school-imp", &[updated_row], "update").unwrap();
+        assert_eq!(rep_upd.updated, 1);
+
+        let new_fn: String = conn
+            .query_row("SELECT fonction FROM staff WHERE matricule = 'PER-0001'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(new_fn, "Censeur");
+
+        let queued_staff: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pending_mutations WHERE entity_type = 'staff' AND school_id = 'school-imp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_staff, 3);
+    }
+
+    #[test]
+    fn test_import_classes_batch_creates_structure_and_links_teacher() {
+        let _guard = crate::auth_guard::lock_test_session();
+        let mut conn = setup_import_db();
+
+        import_staff_batch_conn(
+            &mut conn,
+            "school-imp",
+            &[sample_staff_row(2, "Mensah", "Koffi", Some("PER-0001"))],
+            "skip",
+        )
+        .unwrap();
+
+        let rows = vec![
+            ClassImportRow {
+                row_number: 2,
+                name: "6ème A".to_string(),
+                section_name: Some("Collège".to_string()),
+                level_name: Some("6ème".to_string()),
+                series_name: None,
+                homeroom_teacher_ref: Some("PER-0001".to_string()),
+            },
+            ClassImportRow {
+                row_number: 3,
+                name: "Tle D1".to_string(),
+                section_name: Some("Lycée".to_string()),
+                level_name: Some("Terminale".to_string()),
+                series_name: Some("D".to_string()),
+                homeroom_teacher_ref: Some("koffi@imp.tg".to_string()),
+            },
+            ClassImportRow {
+                row_number: 4,
+                name: "Classe Invalide".to_string(),
+                section_name: Some("Collège".to_string()),
+                level_name: Some("5ème".to_string()),
+                series_name: None,
+                homeroom_teacher_ref: Some("PROF-INEXISTANT".to_string()),
+            },
+        ];
+
+        let report = import_classes_batch_conn(&mut conn, "school-imp", "ay-imp", &rows, "skip").unwrap();
+        assert_eq!(report.created, 2);
+        assert_eq!(report.sections_created, 2);
+        assert_eq!(report.levels_created, 2);
+        assert_eq!(report.series_created, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].reason.contains("introuvable"));
+
+        let (lvl_id, ser_id, teacher_id): (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT level_id, series_id, homeroom_teacher_id FROM classes WHERE name = 'Tle D1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(lvl_id.is_some());
+        assert!(ser_id.is_some());
+        assert!(teacher_id.is_some());
+    }
+
+    #[test]
+    fn test_import_subjects_batch_creates_subjects_assigns_teacher_and_enqueues() {
+        let _guard = crate::auth_guard::lock_test_session();
+        let mut conn = setup_import_db();
+
+        import_staff_batch_conn(
+            &mut conn,
+            "school-imp",
+            &[sample_staff_row(2, "Mensah", "Koffi", Some("PER-0001"))],
+            "skip",
+        )
+        .unwrap();
+        import_classes_batch_conn(
+            &mut conn,
+            "school-imp",
+            "ay-imp",
+            &[ClassImportRow {
+                row_number: 2,
+                name: "6ème A".to_string(),
+                section_name: Some("Collège".to_string()),
+                level_name: Some("6ème".to_string()),
+                series_name: None,
+                homeroom_teacher_ref: None,
+            }],
+            "skip",
+        )
+        .unwrap();
+
+        let rows = vec![
+            SubjectImportRow {
+                row_number: 2,
+                subject_name: "Mathématiques".to_string(),
+                subject_code: Some("MATH".to_string()),
+                class_name: "6ème A".to_string(),
+                coefficient: 4.0,
+                weekly_hours: Some(5.0),
+                subject_type: Some("Fondamentale".to_string()),
+                is_mandatory: Some(true),
+                teacher_ref: Some("PER-0001".to_string()),
+                color: Some("#2383e2".to_string()),
+            },
+            SubjectImportRow {
+                row_number: 3,
+                subject_name: "Physique Chimie".to_string(),
+                subject_code: None,
+                class_name: "6ème A".to_string(),
+                coefficient: 3.0,
+                weekly_hours: None,
+                subject_type: None,
+                is_mandatory: Some(false),
+                teacher_ref: Some("koffi@imp.tg".to_string()),
+                color: None,
+            },
+            SubjectImportRow {
+                row_number: 4,
+                subject_name: "SVT".to_string(),
+                subject_code: Some("SVT".to_string()),
+                class_name: "Classe Inconnue".to_string(),
+                coefficient: 2.0,
+                weekly_hours: None,
+                subject_type: None,
+                is_mandatory: Some(true),
+                teacher_ref: None,
+                color: None,
+            },
+        ];
+
+        let report =
+            import_subjects_batch_conn(&mut conn, "school-imp", "ay-imp", &rows, "skip").unwrap();
+        assert_eq!(report.created, 2);
+        assert_eq!(report.subjects_created, 2);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].reason.contains("introuvable"));
+
+        let list = get_all_class_subjects_conn(&conn, "school-imp", "ay-imp").unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|cs| cs.teacher_id.is_some()));
+
+        let ta_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pending_mutations WHERE entity_type = 'teacher_assignments'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ta_count, 2);
+
+        let update_report = import_subjects_batch_conn(
+            &mut conn,
+            "school-imp",
+            "ay-imp",
+            &[SubjectImportRow {
+                row_number: 2,
+                subject_name: "Mathématiques".to_string(),
+                subject_code: Some("MATH".to_string()),
+                class_name: "6ème A".to_string(),
+                coefficient: 5.0,
+                weekly_hours: Some(6.0),
+                subject_type: Some("Fondamentale".to_string()),
+                is_mandatory: Some(true),
+                teacher_ref: Some("PER-0001".to_string()),
+                color: None,
+            }],
+            "update",
+        )
+        .unwrap();
+        assert_eq!(update_report.updated, 1);
+
+        let new_coef: f64 = conn
+            .query_row(
+                "SELECT cs.coefficient FROM class_subjects cs
+                 JOIN subjects s ON cs.subject_id = s.id
+                 WHERE s.name = 'Mathématiques'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_coef, 5.0);
+    }
+
+    #[test]
+    fn test_import_students_batch_creates_enrolls_updates_and_enqueues_history() {
+        let _guard = crate::auth_guard::lock_test_session();
+        let mut conn = setup_import_db();
+
+        import_classes_batch_conn(
+            &mut conn,
+            "school-imp",
+            "ay-imp",
+            &[
+                ClassImportRow {
+                    row_number: 2,
+                    name: "6ème A".to_string(),
+                    section_name: Some("Collège".to_string()),
+                    level_name: Some("6ème".to_string()),
+                    series_name: None,
+                    homeroom_teacher_ref: None,
+                },
+                ClassImportRow {
+                    row_number: 3,
+                    name: "5ème A".to_string(),
+                    section_name: Some("Collège".to_string()),
+                    level_name: Some("5ème".to_string()),
+                    series_name: None,
+                    homeroom_teacher_ref: None,
+                },
+            ],
+            "skip",
+        )
+        .unwrap();
+
+        let rows = vec![
+            StudentImportRow {
+                row_number: 2,
+                matricule: Some("EL-0001".to_string()),
+                last_name: "Agbo".to_string(),
+                first_name: "Kossi".to_string(),
+                gender: Some("M".to_string()),
+                birth_date: Some("2012-03-21".to_string()),
+                birth_place: Some("Lomé".to_string()),
+                class_name: "6ème A".to_string(),
+                enrollment_type: Some("NEW".to_string()),
+                address: Some("Tokoin".to_string()),
+                phone: Some("0022890123456".to_string()),
+                parent_name: Some("Agbo Kokou".to_string()),
+                parent_phone: Some("0022891000000".to_string()),
+                parent_email: Some("parent@imp.tg".to_string()),
+                blood_type: Some("O+".to_string()),
+                medical_notes: None,
+            },
+            StudentImportRow {
+                row_number: 3,
+                matricule: None,
+                last_name: "Lawson".to_string(),
+                first_name: "Afi".to_string(),
+                gender: Some("F".to_string()),
+                birth_date: Some("2012-09-10".to_string()),
+                birth_place: None,
+                class_name: "6ème A".to_string(),
+                enrollment_type: Some("TRANSFER".to_string()),
+                address: None,
+                phone: None,
+                parent_name: None,
+                parent_phone: None,
+                parent_email: None,
+                blood_type: None,
+                medical_notes: None,
+            },
+            StudentImportRow {
+                row_number: 4,
+                matricule: Some("EL-ERR".to_string()),
+                last_name: "Erreur".to_string(),
+                first_name: "Test".to_string(),
+                gender: Some("M".to_string()),
+                birth_date: None,
+                birth_place: None,
+                class_name: "Classe Absente".to_string(),
+                enrollment_type: Some("NEW".to_string()),
+                address: None,
+                phone: None,
+                parent_name: None,
+                parent_phone: None,
+                parent_email: None,
+                blood_type: None,
+                medical_notes: None,
+            },
+        ];
+
+        let report =
+            import_students_batch_conn(&mut conn, "school-imp", "ay-imp", &rows, "skip").unwrap();
+        assert_eq!(report.created, 2);
+        assert_eq!(report.enrollments_created, 2);
+        assert_eq!(report.errors.len(), 1);
+
+        let exported = get_students_export_conn(&conn, "school-imp", "ay-imp").unwrap();
+        assert_eq!(exported.len(), 2);
+        let kossi = exported.iter().find(|s| s.matricule.as_deref() == Some("EL-0001")).unwrap();
+        assert_eq!(kossi.phone.as_deref(), Some("0022890123456"));
+        assert_eq!(kossi.class_name.as_deref(), Some("6ème A"));
+
+        let hist_mutations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pending_mutations WHERE entity_type = 'enrollment_history'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hist_mutations, 2);
+
+        let update_report = import_students_batch_conn(
+            &mut conn,
+            "school-imp",
+            "ay-imp",
+            &[StudentImportRow {
+                row_number: 2,
+                matricule: Some("EL-0001".to_string()),
+                last_name: "Agbo".to_string(),
+                first_name: "Kossi".to_string(),
+                gender: Some("M".to_string()),
+                birth_date: Some("2012-03-21".to_string()),
+                birth_place: Some("Lomé".to_string()),
+                class_name: "5ème A".to_string(),
+                enrollment_type: Some("REPEAT".to_string()),
+                address: None,
+                phone: None,
+                parent_name: None,
+                parent_phone: None,
+                parent_email: None,
+                blood_type: None,
+                medical_notes: None,
+            }],
+            "update",
+        )
+        .unwrap();
+        assert_eq!(update_report.updated, 1);
+
+        let updated_class: String = conn
+            .query_row(
+                "SELECT c.name FROM enrollments e
+                 JOIN students s ON e.student_id = s.id
+                 JOIN classes c ON e.class_id = c.id
+                 WHERE s.matricule = 'EL-0001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_class, "5ème A");
     }
 }

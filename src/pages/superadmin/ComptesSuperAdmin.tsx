@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import {
   KeyRound, Plus, RefreshCw, Copy, Check,
   Building2, UserCheck, Power, Trash2,
@@ -10,24 +9,13 @@ import { Badge, Btn, EmptyState, Field, Modal, SearchInput, Select, TableShell, 
 import SuperAdminShell from './SuperAdminShell';
 import {
   listSchoolCredentials, resetSchoolAdminPassword, setSchoolCredentialStatus, deleteSchoolCredential,
-  createAdminForSchool, listSchools,
-  type SchoolCredential, type School, type SchoolAdminInput,
+  createAdminForSchool, listSchools, listSchoolActiveStaff,
+  type SchoolCredential, type School, type SchoolAdminInput, type SchoolStaffSummary,
 } from '../../lib/superAdminApi';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-interface StaffMember {
-  id: string;
-  school_id: string;
-  nom: string;
-  prenoms: string;
-  matricule: string | null;
-  type_personnel: string | null;
-  fonction: string | null;
-  email: string | null;
-  telephone_principal: string | null;
-  est_actif: boolean;
-}
+type StaffMember = SchoolStaffSummary;
 
 // La Direction est toujours créée depuis la section Établissements (Ecoles.tsx)
 // — ici on ne gère que Secrétaire et Professeur.
@@ -105,11 +93,11 @@ function CreateAccessModal({
     setStaffError('');
     setStaffList([]);
     try {
-      const list = await invoke<StaffMember[]>('get_staff', { schoolId, includePhotos: false });
-      setStaffList(list.filter(s => s.est_actif));
+      const list = await listSchoolActiveStaff(schoolId);
+      setStaffList(list);
     } catch (e: any) {
       setStaffError(
-        typeof e === 'string' ? e : (e?.message ?? 'Impossible de charger le personnel local.')
+        typeof e === 'string' ? e : (e?.message ?? 'Impossible de charger le personnel à distance.')
       );
     } finally {
       setStaffLoading(false);

@@ -3,10 +3,11 @@ import {
   Building2, Save, MapPin, Phone, Mail, Calendar, Check, Globe, Coins, Clock,
   Upload, X, Image as ImageIcon, Landmark, UserCog, Contact, Lightbulb,
   Tag, Hash, School, ShieldCheck, Sparkles, Download, DownloadCloud, RefreshCw,
-  AlertTriangle, CheckCircle2, HardDriveDownload, Rocket
+  AlertTriangle, CheckCircle2, HardDriveDownload, Rocket, FileSpreadsheet
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import AcademicYearsManager from '../components/AcademicYearsManager';
+import ImportExportTab from '../components/ImportExportTab';
 import { useAuth } from '../contexts/AuthContext';
 import { useUpdater } from '../contexts/UpdateContext';
 import { updateSchoolSettings } from '../lib/superAdminApi';
@@ -188,7 +189,7 @@ export default function Settings() {
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<{ type: 'success' | 'error', msg: string } | null>(null);
   const [formData, setFormData] = useState<SchoolSettings>(EMPTY);
-  const [activeTab, setActiveTab] = useState<'general' | 'identity' | 'years' | 'updates'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'identity' | 'years' | 'import_export' | 'updates'>('general');
 
   useEffect(() => {
     const loadSettings = () => {
@@ -258,6 +259,7 @@ export default function Settings() {
     { key: 'general', label: 'Informations générales', icon: <Building2 size={14} /> },
     { key: 'identity', label: 'Identité visuelle', icon: <ImageIcon size={14} /> },
     { key: 'years', label: 'Années scolaires', icon: <Calendar size={14} /> },
+    { key: 'import_export', label: 'Import & Export', icon: <FileSpreadsheet size={14} /> },
     { key: 'updates', label: 'Mises à jour', icon: <DownloadCloud size={14} /> },
   ] as const;
 
@@ -292,7 +294,7 @@ export default function Settings() {
               <RefreshCw size={14} className={updateStatus === 'checking' ? 'animate-spin' : ''} />
               {updateStatus === 'checking' ? 'Vérification...' : 'Rechercher les mises à jour'}
             </button>
-          ) : (
+          ) : activeTab === 'import_export' ? null : (
             <button
               onClick={handleSave}
               disabled={saving || !formData.name}
@@ -306,12 +308,12 @@ export default function Settings() {
       </div>
 
       {/* ── Onglets ── sticky juste en dessous */}
-      <div className="sticky top-[53px] z-10 px-8 border-b border-[#e9e8e4] bg-white flex items-center gap-1">
+      <div className="sticky top-[53px] z-10 px-8 border-b border-[#e9e8e4] bg-white flex items-center gap-2 overflow-x-auto">
         {TABS.map(tab => (
           <button
             key={tab.key}
             onClick={() => setActiveTab(tab.key)}
-            className={`flex items-center gap-2 px-3 py-2.5 border-b-2 text-[13px] font-medium transition-all cursor-pointer ${
+            className={`flex items-center gap-2 px-3 py-2.5 border-b-2 text-[13px] font-medium whitespace-nowrap flex-shrink-0 transition-all cursor-pointer ${
               activeTab === tab.key
                 ? 'border-[#37352f] text-[#37352f]'
                 : 'border-transparent text-[#787774] hover:text-[#37352f]'
@@ -958,6 +960,8 @@ export default function Settings() {
 
             </div>
           )}
+
+          {activeTab === 'import_export' && <ImportExportTab />}
 
         </div>
       </div>

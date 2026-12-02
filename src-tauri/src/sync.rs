@@ -454,6 +454,18 @@ fn recover_stale_syncing_mutations(db_path: &PathBuf) {
     }
 }
 
+fn sanitize_outbox_payload(entity_type: &str, payload: &Value) -> Value {
+    let mut sanitized = payload.clone();
+    // La table Supabase `enrollment_history` n'a pas de colonne `school_id`
+    // (le rattachement à l'école passe par `enrollment_id`).
+    if entity_type == "enrollment_history" {
+        if let Some(obj) = sanitized.as_object_mut() {
+            obj.remove("school_id");
+        }
+    }
+    sanitized
+}
+
 async fn process_outbox(
     db_path: &PathBuf,
     client: &Client,
@@ -549,6 +561,7 @@ async fn process_outbox(
             };
 
             let is_write = operation == "INSERT" || operation == "UPSERT" || operation == "UPDATE";
+            let outgoing_payload = sanitize_outbox_payload(&entity_type, &payload);
             let record_id = payload
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -559,7 +572,7 @@ async fn process_outbox(
                     headers(
                         client
                             .post(format!("{}?on_conflict=id", endpoint))
-                            .json(&payload),
+                            .json(&outgoing_payload),
                     )
                     .send()
                     .await
@@ -569,7 +582,7 @@ async fn process_outbox(
                         headers(
                             client
                                 .patch(format!("{}?id=eq.{}", endpoint, rid))
-                                .json(&payload),
+                                .json(&outgoing_payload),
                         )
                         .send()
                         .await
@@ -6159,5 +6172,65 @@ mod tests {
             load_inbound_cursor_for_school(&db_path, Some("school-sync-1")).is_none(),
             "Une nouvelle école doit démarrer sans curseur pour effectuer une sync initiale complète"
         );
+    }
+
+    #[test]
+    fn test_outbound_strips_school_id_for_enrollment_history() {
+        let raw_hist = json!({
+            "id": "hist-1",
+            "school_id": "school-sync-1",
+            "enrollment_id": "enr-1",
+            "student_id": "stu-1",
+            "academic_year_id": "ay-1",
+            "reason": "NEW",
+            "changed_at": "2026-12-02T10:00:00Z"
+        });
+        let sanitized = sanitize_outbox_payload("enrollment_history", &raw_hist);
+        assert!(sanitized.get("school_id").is_none());
+        assert_eq!(sanitized["enrollment_id"], "enr-1");
+
+        // Les autres tables conservent bien leur school_id
+        let raw_student = json!({
+            "id": "stu-1",
+            "school_id": "school-sync-1",
+            "first_name": "Kossi"
+        });
+        let untouched = sanitize_outbox_payload("students", &raw_student);
+        assert_eq!(untouched["school_id"], "school-sync-1");
+
+        // Vérifier que les anciennes mutations FAILED rejouées passent quand school_id est retiré
+        let (_guard, db_path) = setup_test_db();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO pending_mutations (id, school_id, entity_type, entity_id, operation, payload, status, attempt_count)
+             VALUES ('mut-hist-1', 'school-sync-1', 'enrollment_history', 'hist-1', 'INSERT', ?1, 'FAILED', 1)",
+            rusqlite::params![raw_hist.to_string()],
+        )
+        .unwrap();
+        assert_eq!(reset_exhausted_mutations(&db_path), 1);
+
+        let (mock_url, stop_flag, server_handle) = spawn_mock_server(|req| {
+            if req.contains("/rest/v1/enrollment_history") && !req.contains("school_id") {
+                (201, "{}".to_string())
+            } else {
+                (400, "{\"message\":\"school_id ne doit pas être envoyé\"}".to_string())
+            }
+        });
+        let client = Client::new();
+        let res = Runtime::new().unwrap().block_on(async {
+            process_outbox(&db_path, &client, &mock_url, "anon", "jwt").await
+        });
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
+
+        assert!(res.is_ok(), "Outbox doit réussir après nettoyage : {:?}", res);
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM pending_mutations WHERE id = 'mut-hist-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "SYNCED");
     }
 }
