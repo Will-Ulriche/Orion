@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 
-export type ImportModuleKey = 'staff' | 'classes' | 'subjects' | 'students';
+export type ImportModuleKey = 'staff' | 'classes' | 'subjects' | 'students' | 'fees' | 'library';
 export type DuplicateMode = 'skip' | 'update';
 
 export interface ColumnSpec {
@@ -87,6 +87,35 @@ export interface StudentImportRow {
   medical_notes: string | null;
 }
 
+export interface FeeImportRow {
+  row_number: number;
+  name: string;
+  amount: number;
+  fee_type: string;
+  applies_to: string;
+  class_name: string | null;
+  level: string | null;
+  due_date: string | null;
+  is_mandatory: boolean;
+}
+
+export interface LibraryBookImportRow {
+  row_number: number;
+  title: string;
+  isbn: string | null;
+  author: string | null;
+  category_name: string | null;
+  publisher: string | null;
+  publication_year: number | null;
+  language: string | null;
+  edition: string | null;
+  pages: number | null;
+  shelf_location: string | null;
+  is_reference: boolean;
+  copies_count: number;
+  description: string | null;
+}
+
 export interface PreviewEntry<T> {
   rowNumber: number;
   status: 'create' | 'update' | 'error';
@@ -111,6 +140,8 @@ export interface BatchImportReport {
   series_created?: number;
   subjects_created?: number;
   enrollments_created?: number;
+  categories_created?: number;
+  copies_created?: number;
   errors: ImportRowError[];
 }
 
@@ -166,12 +197,49 @@ export interface ExistingStudentSummary {
   enrollment_type?: string | null;
 }
 
+export interface ExistingFeeSummary {
+  id: string;
+  name: string;
+  amount: number;
+  fee_type: string;
+  applies_to: string;
+  class_id?: string | null;
+  class_name?: string | null;
+  level?: string | null;
+  due_date?: string | null;
+  is_mandatory: boolean;
+}
+
+export interface ExistingLibraryCategorySummary {
+  id: string;
+  name: string;
+}
+
+export interface ExistingLibraryBookSummary {
+  id: string;
+  category_id?: string | null;
+  category_name?: string | null;
+  isbn?: string | null;
+  title: string;
+  author?: string | null;
+  publisher?: string | null;
+  publication_year?: number | null;
+  language?: string | null;
+  edition?: string | null;
+  pages?: number | null;
+  description?: string | null;
+  shelf_location?: string | null;
+  is_reference: boolean;
+  copy_count?: number;
+}
+
 export interface StructureReferences {
   sections?: Array<{ id: string; name: string }>;
   levels?: Array<{ id: string; section_id: string; name: string }>;
   series?: Array<{ id: string; level_id: string; name: string }>;
   classes?: Array<{ id: string; name: string }>;
   staff?: ExistingStaffSummary[];
+  libraryCategories?: ExistingLibraryCategorySummary[];
 }
 
 export const STAFF_COLUMNS: ColumnSpec[] = [
@@ -666,6 +734,183 @@ export const STUDENTS_COLUMNS: ColumnSpec[] = [
   },
 ];
 
+export const FEES_COLUMNS: ColumnSpec[] = [
+  {
+    key: 'name',
+    header: 'Libellé *',
+    required: true,
+    format: 'Texte obligatoire',
+    description: 'Nom du tarif ou frais (ex: Scolarité Tranche 1)',
+    example: 'EXEMPLE - Frais de scolarité Tranche 1',
+    aliases: ['libelle', 'nom', 'name', 'frais', 'tarif'],
+  },
+  {
+    key: 'amount',
+    header: 'Montant *',
+    required: true,
+    format: 'Entier > 0 (FCFA)',
+    description: 'Montant dû pour ce frais',
+    example: '45000',
+    aliases: ['montant', 'amount', 'prix', 'tarif_montant'],
+  },
+  {
+    key: 'fee_type',
+    header: 'Type de frais',
+    format: 'SCOLARITE / INSCRIPTION / CANTINE / TRANSPORT / EXAMEN / AUTRE',
+    description: 'Catégorie du frais (SCOLARITE par défaut)',
+    example: 'SCOLARITE',
+    aliases: ['type_de_frais', 'type_frais', 'fee_type', 'type'],
+  },
+  {
+    key: 'applies_to',
+    header: 'Portée',
+    format: 'ALL / CLASS / LEVEL (Tous / Classe / Niveau)',
+    description: "Cible d'application : toute l'école, une classe précise ou un niveau",
+    example: 'CLASS',
+    aliases: ['portee', 'applies_to', 'cible', 'application'],
+  },
+  {
+    key: 'class_name',
+    header: 'Classe (si portée CLASS)',
+    format: 'Nom exact de classe existante',
+    description: 'Obligatoire si Portée = CLASS',
+    example: '6ème A',
+    aliases: ['classe', 'class_name', 'classe_si_portee_class'],
+  },
+  {
+    key: 'level',
+    header: 'Niveau (si portée LEVEL)',
+    format: 'Texte (ex: 6ème, Terminale)',
+    description: 'Obligatoire si Portée = LEVEL',
+    example: '',
+    aliases: ['niveau', 'level', 'niveau_si_portee_level'],
+  },
+  {
+    key: 'due_date',
+    header: "Date d'échéance",
+    format: 'AAAA-MM-JJ ou JJ/MM/AAAA',
+    description: 'Date limite de paiement recommandée',
+    example: '2026-11-15',
+    aliases: ['date_d_echeance', 'date_echeance', 'echeance', 'due_date'],
+  },
+  {
+    key: 'is_mandatory',
+    header: 'Obligatoire (Oui/Non)',
+    format: 'Oui ou Non (Oui par défaut)',
+    description: 'Frais obligatoire ou facultatif',
+    example: 'Oui',
+    aliases: ['obligatoire', 'is_mandatory'],
+  },
+];
+
+export const LIBRARY_COLUMNS: ColumnSpec[] = [
+  {
+    key: 'title',
+    header: 'Titre *',
+    required: true,
+    format: 'Texte obligatoire',
+    description: "Titre complet de l'ouvrage",
+    example: 'EXEMPLE - Le Petit Prince',
+    aliases: ['titre', 'title', 'ouvrage', 'livre'],
+  },
+  {
+    key: 'isbn',
+    header: 'ISBN',
+    format: 'Texte / Code-barres',
+    description: 'Identifiant ISBN (sert à éviter les doublons)',
+    example: '9782070612758',
+    aliases: ['isbn', 'code_isbn'],
+  },
+  {
+    key: 'author',
+    header: 'Auteur',
+    format: 'Texte',
+    description: "Nom de l'auteur principal",
+    example: 'Antoine de Saint-Exupéry',
+    aliases: ['auteur', 'author', 'ecrivain'],
+  },
+  {
+    key: 'category_name',
+    header: 'Catégorie',
+    format: 'Texte (créée automatiquement si absente)',
+    description: 'Rayon ou genre (ex: Roman, Sciences, Manuel)',
+    example: 'Littérature',
+    aliases: ['categorie', 'category_name', 'category', 'genre'],
+  },
+  {
+    key: 'publisher',
+    header: 'Éditeur',
+    format: 'Texte',
+    description: "Maison d'édition",
+    example: 'Gallimard',
+    aliases: ['editeur', 'publisher', 'maison_edition'],
+  },
+  {
+    key: 'publication_year',
+    header: 'Année publication',
+    format: 'Nombre sur 4 chiffres',
+    description: 'Année de parution',
+    example: '1943',
+    aliases: ['annee_publication', 'annee', 'publication_year'],
+  },
+  {
+    key: 'language',
+    header: 'Langue',
+    format: 'Texte',
+    description: "Langue principale de l'ouvrage",
+    example: 'Français',
+    aliases: ['langue', 'language'],
+  },
+  {
+    key: 'edition',
+    header: 'Édition',
+    format: 'Texte',
+    description: 'Numéro ou mention d’édition',
+    example: 'Folio',
+    aliases: ['edition'],
+  },
+  {
+    key: 'pages',
+    header: 'Pages',
+    format: 'Entier positif',
+    description: 'Nombre de pages',
+    example: '96',
+    aliases: ['pages', 'nb_pages'],
+  },
+  {
+    key: 'shelf_location',
+    header: 'Rayon / Emplacement',
+    format: 'Texte',
+    description: 'Cote ou étagère physique',
+    example: 'Rayon A-2',
+    aliases: ['rayon_emplacement', 'rayon', 'emplacement', 'shelf_location'],
+  },
+  {
+    key: 'is_reference',
+    header: 'Consultation sur place (Oui/Non)',
+    format: 'Oui ou Non (Non par défaut)',
+    description: 'Ouvrage exclu du prêt à domicile',
+    example: 'Non',
+    aliases: ['consultation_sur_place', 'reference', 'is_reference', 'sur_place'],
+  },
+  {
+    key: 'copies_count',
+    header: "Nombre d'exemplaires",
+    format: 'Entier >= 0 (1 par défaut à la création)',
+    description: 'Exemplaires créés automatiquement à la création',
+    example: '3',
+    aliases: ['nombre_d_exemplaires', 'exemplaires', 'copies_count', 'quantite'],
+  },
+  {
+    key: 'description',
+    header: 'Résumé / Notes',
+    format: 'Texte libre',
+    description: 'Description courte ou remarque',
+    example: 'Classique jeunesse au programme',
+    aliases: ['resume_notes', 'description', 'resume', 'notes'],
+  },
+];
+
 export function getModuleColumns(moduleKey: ImportModuleKey): ColumnSpec[] {
   switch (moduleKey) {
     case 'staff':
@@ -676,6 +921,10 @@ export function getModuleColumns(moduleKey: ImportModuleKey): ColumnSpec[] {
       return SUBJECTS_COLUMNS;
     case 'students':
       return STUDENTS_COLUMNS;
+    case 'fees':
+      return FEES_COLUMNS;
+    case 'library':
+      return LIBRARY_COLUMNS;
   }
 }
 
@@ -838,6 +1087,10 @@ function buildGuideRows(specs: ColumnSpec[], refs?: StructureReferences): (strin
     rows.push(['', '', '', '']);
     rows.push(['CLASSES EXISTANTES (Année sélectionnée)', refs.classes.map((c) => c.name).join(' | '), '', '']);
   }
+  if (refs?.libraryCategories && refs.libraryCategories.length > 0) {
+    rows.push(['', '', '', '']);
+    rows.push(['CATÉGORIES BIBLIOTHÈQUE', refs.libraryCategories.map((c) => c.name).join(' | '), '', '']);
+  }
   if (refs?.staff && refs.staff.length > 0) {
     rows.push(['', '', '', '']);
     rows.push(['PERSONNEL DISPONIBLE (Pour colonne Professeur / Titulaire)', 'Matricule', 'Email', 'Nom & Prénoms']);
@@ -960,6 +1213,49 @@ export function buildStudentsExportBase64(students: ExistingStudentSummary[]): s
   return workbookToBase64(wb);
 }
 
+export function buildFeesExportBase64(fees: ExistingFeeSummary[]): string {
+  const wb = XLSX.utils.book_new();
+  const headers = FEES_COLUMNS.map((c) => c.header);
+
+  const rows = fees.map((f) => [
+    f.name,
+    f.amount,
+    f.fee_type ?? 'SCOLARITE',
+    f.applies_to ?? 'ALL',
+    f.class_name ?? '',
+    f.level ?? '',
+    f.due_date ?? '',
+    f.is_mandatory === false ? 'Non' : 'Oui',
+  ]);
+
+  XLSX.utils.book_append_sheet(wb, buildStyledSheet(headers, rows), 'Données');
+  return workbookToBase64(wb);
+}
+
+export function buildLibraryExportBase64(books: ExistingLibraryBookSummary[]): string {
+  const wb = XLSX.utils.book_new();
+  const headers = LIBRARY_COLUMNS.map((c) => c.header);
+
+  const rows = books.map((b) => [
+    b.title,
+    b.isbn ?? '',
+    b.author ?? '',
+    b.category_name ?? '',
+    b.publisher ?? '',
+    b.publication_year ?? '',
+    b.language ?? '',
+    b.edition ?? '',
+    b.pages ?? '',
+    b.shelf_location ?? '',
+    b.is_reference ? 'Oui' : 'Non',
+    b.copy_count ?? 0,
+    b.description ?? '',
+  ]);
+
+  XLSX.utils.book_append_sheet(wb, buildStyledSheet(headers, rows), 'Données');
+  return workbookToBase64(wb);
+}
+
 function buildAliasMap(specs: ColumnSpec[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const spec of specs) {
@@ -1016,6 +1312,7 @@ export function extractSheetRows(buffer: ArrayBuffer, specs: ColumnSpec[]): Arra
         'parent_phone',
         'teacher_ref',
         'subject_code',
+        'isbn',
       ].includes(field)) {
         values[field] = dispVal || cleanText(rawVal);
       } else {
@@ -1025,12 +1322,13 @@ export function extractSheetRows(buffer: ArrayBuffer, specs: ColumnSpec[]): Arra
     });
 
     // Ignorer la ligne d'exemple fournie dans le modèle
-    const primaryExampleCheck = `${cleanText(values.matricule)} ${cleanText(values.nom)} ${cleanText(values.name)} ${cleanText(values.last_name)} ${cleanText(values.subject_name)}`.trim();
+    const primaryExampleCheck = `${cleanText(values.matricule)} ${cleanText(values.nom)} ${cleanText(values.name)} ${cleanText(values.last_name)} ${cleanText(values.subject_name)} ${cleanText(values.title)}`.trim();
     if (
       /^EXEMPLE\s*-/i.test(cleanText(values.nom)) ||
       /^EXEMPLE\s*-/i.test(cleanText(values.name)) ||
       /^EXEMPLE\s*-/i.test(cleanText(values.last_name)) ||
       /^EXEMPLE\s*-/i.test(cleanText(values.subject_name)) ||
+      /^EXEMPLE\s*-/i.test(cleanText(values.title)) ||
       /^EXEMPLE\s*-/i.test(primaryExampleCheck)
     ) {
       continue;
@@ -1422,6 +1720,214 @@ export function validateStudentImportRows(
         parent_email: parentEmail,
         blood_type: cleanOptional(values.blood_type),
         medical_notes: cleanOptional(values.medical_notes),
+      },
+    };
+  });
+}
+
+function normalizeFeeType(raw: unknown): string {
+  const txt = cleanText(raw);
+  if (!txt) return 'SCOLARITE';
+  return txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+}
+
+function normalizeAppliesTo(raw: unknown): { value: 'ALL' | 'CLASS' | 'LEVEL'; valid: boolean } {
+  const txt = cleanText(raw);
+  if (!txt) return { value: 'ALL', valid: true };
+  const norm = txt.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+  if (['ALL', 'TOUS', 'TOUT', 'ECOLE', 'GENERAL'].includes(norm)) return { value: 'ALL', valid: true };
+  if (['CLASS', 'CLASSE'].includes(norm)) return { value: 'CLASS', valid: true };
+  if (['LEVEL', 'NIVEAU'].includes(norm)) return { value: 'LEVEL', valid: true };
+  return { value: 'ALL', valid: false };
+}
+
+export function validateFeeImportRows(
+  buffer: ArrayBuffer,
+  existingFees: ExistingFeeSummary[],
+  existingClasses: ExistingClassSummary[],
+): PreviewEntry<FeeImportRow>[] {
+  const parsed = extractSheetRows(buffer, FEES_COLUMNS);
+  const seenKeys = new Set<string>();
+  const classesByName = new Map(existingClasses.map((c) => [c.name.trim().toLowerCase(), c]));
+  const existingByKey = new Map<string, ExistingFeeSummary>();
+  for (const f of existingFees) {
+    const scopeTarget =
+      f.applies_to === 'CLASS'
+        ? (f.class_name ?? '').trim().toLowerCase()
+        : f.applies_to === 'LEVEL'
+          ? (f.level ?? '').trim().toLowerCase()
+          : '';
+    existingByKey.set(
+      `${f.name.trim().toLowerCase()}|${f.applies_to}|${scopeTarget}`,
+      f,
+    );
+  }
+
+  return parsed.map(({ rowNumber, values, rawDisplay }) => {
+    const errors: string[] = [];
+    const name = cleanText(values.name);
+    if (!name) errors.push('Libellé obligatoire manquant');
+
+    const amountParsed = parseOptionalInt(values.amount);
+    let amount = 0;
+    if (!cleanText(values.amount)) {
+      errors.push('Montant obligatoire manquant');
+    } else if (!amountParsed.valid || amountParsed.value === null || amountParsed.value <= 0) {
+      errors.push(`Montant invalide (${cleanText(values.amount)}), entier > 0 attendu`);
+    } else {
+      amount = amountParsed.value;
+    }
+
+    const scopeParsed = normalizeAppliesTo(values.applies_to);
+    if (!scopeParsed.valid) {
+      errors.push(`Portée invalide (${cleanText(values.applies_to)}), attendu ALL, CLASS ou LEVEL`);
+    }
+
+    let className = cleanOptional(values.class_name);
+    let level = cleanOptional(values.level);
+    if (scopeParsed.value === 'CLASS') {
+      if (!className) {
+        errors.push('Classe obligatoire lorsque Portée = CLASS');
+      } else if (!classesByName.has(className.toLowerCase())) {
+        errors.push(`Classe introuvable pour cette année (${className})`);
+      }
+      level = null;
+    } else if (scopeParsed.value === 'LEVEL') {
+      if (!level) errors.push('Niveau obligatoire lorsque Portée = LEVEL');
+      className = null;
+    } else {
+      className = null;
+      level = null;
+    }
+
+    const dueParsed = parseExcelDate(values.due_date);
+    if (!dueParsed.valid) errors.push(`Date d'échéance invalide (${cleanText(values.due_date)})`);
+
+    const mandatoryParsed = parseExcelBoolean(values.is_mandatory, true);
+    if (!mandatoryParsed.valid) errors.push('Obligatoire invalide (Oui/Non)');
+
+    const scopeKey =
+      scopeParsed.value === 'CLASS'
+        ? (className ?? '').toLowerCase()
+        : scopeParsed.value === 'LEVEL'
+          ? (level ?? '').toLowerCase()
+          : '';
+    const fullKey = `${name.toLowerCase()}|${scopeParsed.value}|${scopeKey}`;
+    if (name) {
+      if (seenKeys.has(fullKey)) errors.push(`Tarif en double dans le fichier (${name})`);
+      seenKeys.add(fullKey);
+    }
+
+    const existing = name ? existingByKey.get(fullKey) : undefined;
+
+    return {
+      rowNumber,
+      status: errors.length > 0 ? 'error' : existing ? 'update' : 'create',
+      errors,
+      raw: rawDisplay,
+      matchHint: existing?.name,
+      data: {
+        row_number: rowNumber,
+        name,
+        amount,
+        fee_type: normalizeFeeType(values.fee_type),
+        applies_to: scopeParsed.value,
+        class_name: className,
+        level,
+        due_date: dueParsed.value,
+        is_mandatory: mandatoryParsed.value,
+      },
+    };
+  });
+}
+
+export function validateLibraryImportRows(
+  buffer: ArrayBuffer,
+  existingBooks: ExistingLibraryBookSummary[],
+): PreviewEntry<LibraryBookImportRow>[] {
+  const parsed = extractSheetRows(buffer, LIBRARY_COLUMNS);
+  const seenIsbn = new Set<string>();
+  const seenTitleAuthor = new Set<string>();
+
+  const existingByIsbn = new Map<string, ExistingLibraryBookSummary>();
+  const existingByTitleAuthor = new Map<string, ExistingLibraryBookSummary>();
+  for (const b of existingBooks) {
+    if (b.isbn) existingByIsbn.set(b.isbn.trim().toLowerCase(), b);
+    existingByTitleAuthor.set(
+      `${b.title.trim().toLowerCase()}|${(b.author ?? '').trim().toLowerCase()}`,
+      b,
+    );
+  }
+
+  return parsed.map(({ rowNumber, values, rawDisplay }) => {
+    const errors: string[] = [];
+    const title = cleanText(values.title);
+    if (!title) errors.push('Titre obligatoire manquant');
+
+    const isbn = cleanOptional(values.isbn);
+    const author = cleanOptional(values.author);
+
+    if (isbn) {
+      const k = isbn.toLowerCase();
+      if (seenIsbn.has(k)) errors.push(`ISBN en double dans le fichier (${isbn})`);
+      seenIsbn.add(k);
+    }
+    if (title) {
+      const k = `${title.toLowerCase()}|${(author ?? '').toLowerCase()}`;
+      if (seenTitleAuthor.has(k)) errors.push(`Ouvrage en double dans le fichier (${title})`);
+      seenTitleAuthor.add(k);
+    }
+
+    const yearParsed = parseOptionalInt(values.publication_year);
+    if (
+      !yearParsed.valid ||
+      (yearParsed.value !== null && (yearParsed.value < 1000 || yearParsed.value > 2100))
+    ) {
+      errors.push(`Année de publication invalide (${cleanText(values.publication_year)})`);
+    }
+
+    const pagesParsed = parseOptionalInt(values.pages);
+    if (!pagesParsed.valid || pagesParsed.value === 0) {
+      errors.push('Nombre de pages invalide');
+    }
+
+    const refParsed = parseExcelBoolean(values.is_reference, false);
+    if (!refParsed.valid) errors.push('Consultation sur place invalide (Oui/Non)');
+
+    const copiesParsed = parseOptionalInt(values.copies_count);
+    let copiesCount = 1;
+    if (!copiesParsed.valid) {
+      errors.push("Nombre d'exemplaires invalide");
+    } else if (copiesParsed.value !== null) {
+      copiesCount = copiesParsed.value;
+    }
+
+    const existing =
+      (isbn && existingByIsbn.get(isbn.toLowerCase())) ||
+      (title && existingByTitleAuthor.get(`${title.toLowerCase()}|${(author ?? '').toLowerCase()}`)) ||
+      undefined;
+
+    return {
+      rowNumber,
+      status: errors.length > 0 ? 'error' : existing ? 'update' : 'create',
+      errors,
+      raw: rawDisplay,
+      matchHint: existing?.title,
+      data: {
+        row_number: rowNumber,
+        title,
+        isbn,
+        author,
+        category_name: cleanOptional(values.category_name),
+        publisher: cleanOptional(values.publisher),
+        publication_year: yearParsed.value,
+        language: cleanOptional(values.language),
+        edition: cleanOptional(values.edition),
+        pages: pagesParsed.value,
+        shelf_location: cleanOptional(values.shelf_location),
+        is_reference: refParsed.value,
+        copies_count: copiesCount,
+        description: cleanOptional(values.description),
       },
     };
   });

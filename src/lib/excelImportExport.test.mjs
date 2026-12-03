@@ -4,6 +4,8 @@ import * as XLSX from 'xlsx';
 import {
   buildClassesExportBase64,
   buildErrorReportBase64,
+  buildFeesExportBase64,
+  buildLibraryExportBase64,
   buildStaffExportBase64,
   buildStudentsExportBase64,
   buildSubjectsExportBase64,
@@ -12,6 +14,8 @@ import {
   parseExcelBoolean,
   parseExcelDate,
   validateClassImportRows,
+  validateFeeImportRows,
+  validateLibraryImportRows,
   validateStaffImportRows,
   validateStudentImportRows,
   validateSubjectImportRows,
@@ -304,4 +308,127 @@ test('excelImportExport : validation, modèles et export/ré-import des élèves
   assert.equal(roundTrip[0].status, 'create');
   assert.equal(roundTrip[0].data.matricule, 'EL-0001');
   assert.equal(roundTrip[0].data.class_name, '6ème A');
+});
+
+test('excelImportExport : validation, modèles et export/ré-import des tarifs', () => {
+  const classes = [{ id: 'cls-6a', name: '6ème A', level: '6ème' }];
+
+  const tplB64 = buildTemplateWorkbookBase64('fees', { classes });
+  assert.deepEqual(validateFeeImportRows(base64ToArrayBuffer(tplB64), [], classes), []);
+
+  const buf = aoaToArrayBuffer(
+    [
+      'Libellé *',
+      'Montant *',
+      'Type de frais',
+      'Portée',
+      'Classe (si portée CLASS)',
+      'Niveau (si portée LEVEL)',
+      "Date d'échéance",
+      'Obligatoire (Oui/Non)',
+    ],
+    [
+      ['Inscription', 15000, 'INSCRIPTION', 'ALL', '', '', '15/10/2026', 'Oui'],
+      ['Scolarité 6ème A', 45000, 'Scolarité', 'Classe', '6ème A', '', '2026-11-15', 'Oui'],
+      ['Tarif Erreur', 0, '', 'CLASS', 'Classe Inconnue', '', '', 'Non'],
+      ['Niveau manquant', 10000, '', 'LEVEL', '', '', '', 'Oui'],
+    ],
+  );
+
+  const existingFees = [
+    {
+      id: 'fee-1',
+      name: 'Inscription',
+      amount: 15000,
+      fee_type: 'INSCRIPTION',
+      applies_to: 'ALL',
+      is_mandatory: true,
+    },
+  ];
+
+  const preview = validateFeeImportRows(buf, existingFees, classes);
+  assert.equal(preview.length, 4);
+  assert.equal(preview[0].status, 'update');
+  assert.equal(preview[0].data.due_date, '2026-10-15');
+  assert.equal(preview[1].status, 'create');
+  assert.equal(preview[1].data.applies_to, 'CLASS');
+  assert.equal(preview[2].status, 'error');
+  assert.ok(preview[2].errors.some((e) => e.includes('Montant invalide')));
+  assert.ok(preview[2].errors.some((e) => e.includes('Classe introuvable')));
+  assert.equal(preview[3].status, 'error');
+  assert.ok(preview[3].errors[0].includes('Niveau obligatoire'));
+
+  const expB64 = buildFeesExportBase64([
+    {
+      id: 'fee-2',
+      name: 'Cantine',
+      amount: 25000,
+      fee_type: 'CANTINE',
+      applies_to: 'CLASS',
+      class_id: 'cls-6a',
+      class_name: '6ème A',
+      due_date: '2026-12-01',
+      is_mandatory: false,
+    },
+  ]);
+  const roundTrip = validateFeeImportRows(base64ToArrayBuffer(expB64), [], classes);
+  assert.equal(roundTrip.length, 1);
+  assert.equal(roundTrip[0].status, 'create');
+  assert.equal(roundTrip[0].data.amount, 25000);
+  assert.equal(roundTrip[0].data.is_mandatory, false);
+});
+
+test('excelImportExport : validation, modèles et export/ré-import du catalogue bibliothèque', () => {
+  const tplB64 = buildTemplateWorkbookBase64('library', {
+    libraryCategories: [{ id: 'cat-1', name: 'Roman' }],
+  });
+  assert.deepEqual(validateLibraryImportRows(base64ToArrayBuffer(tplB64), []), []);
+
+  const buf = aoaToArrayBuffer(
+    [
+      'Titre *',
+      'ISBN',
+      'Auteur',
+      'Catégorie',
+      'Année publication',
+      'Pages',
+      'Consultation sur place (Oui/Non)',
+      "Nombre d'exemplaires",
+    ],
+    [
+      ['Les Misérables', '9782253096337', 'Victor Hugo', 'Roman', 1862, 512, 'Non', 4],
+      ['Dictionnaire Larousse', '', 'Collectif', 'Référence', 2024, 1800, 'Oui', 2],
+      ['Doublon ISBN', '9782253096337', 'Autre', '', 2020, 0, 'Oui', 1],
+    ],
+  );
+
+  const existingBooks = [
+    {
+      id: 'bk-1',
+      isbn: '9782253096337',
+      title: 'Les Misérables',
+      author: 'Victor Hugo',
+      category_name: 'Roman',
+      publication_year: 1862,
+      pages: 512,
+      is_reference: false,
+      copy_count: 4,
+    },
+  ];
+
+  const preview = validateLibraryImportRows(buf, existingBooks);
+  assert.equal(preview.length, 3);
+  assert.equal(preview[0].status, 'update');
+  assert.equal(preview[0].data.copies_count, 4);
+  assert.equal(preview[1].status, 'create');
+  assert.equal(preview[1].data.is_reference, true);
+  assert.equal(preview[2].status, 'error');
+  assert.ok(preview[2].errors.some((e) => e.includes('ISBN en double')));
+  assert.ok(preview[2].errors.some((e) => e.includes('pages invalide')));
+
+  const expB64 = buildLibraryExportBase64(existingBooks);
+  const roundTrip = validateLibraryImportRows(base64ToArrayBuffer(expB64), []);
+  assert.equal(roundTrip.length, 1);
+  assert.equal(roundTrip[0].data.isbn, '9782253096337');
+  assert.equal(roundTrip[0].data.copies_count, 4);
 });

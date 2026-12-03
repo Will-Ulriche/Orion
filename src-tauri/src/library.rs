@@ -8,11 +8,12 @@
 // franchit la frontière d'un établissement.
 
 use chrono::NaiveDate;
-use rusqlite::{types::Value as SqlValue, Connection};
+use rusqlite::{types::Value as SqlValue, Connection, OptionalExtension};
+use serde::Deserialize;
 use serde_json::json;
 use tauri::State;
 
-use crate::commands::{enqueue_entity, DbState};
+use crate::commands::{enqueue_entity, BatchImportReport, DbState, ImportRowError};
 use crate::models::{
     LibraryBook, LibraryCategory, LibraryCopy, LibraryDashboard, LibraryLoan, LibraryPenalty,
     LibraryReader, LibraryReservation, LibraryReturn, LibrarySettings,
@@ -3436,6 +3437,264 @@ pub fn clear_library_data(school_id: String, state: State<'_, DbState>) -> Resul
         json!({ "school_id": school_id }),
     );
     Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LibraryBookImportRow {
+    pub row_number: usize,
+    pub title: String,
+    pub isbn: Option<String>,
+    pub author: Option<String>,
+    pub category_name: Option<String>,
+    pub publisher: Option<String>,
+    pub publication_year: Option<i64>,
+    pub language: Option<String>,
+    pub edition: Option<String>,
+    pub pages: Option<i64>,
+    pub shelf_location: Option<String>,
+    pub is_reference: Option<bool>,
+    pub copies_count: Option<i64>,
+    pub description: Option<String>,
+}
+
+fn opt_clean(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn next_category_code(tx: &rusqlite::Transaction<'_>, school_id: &str, name: &str) -> String {
+    let base: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect::<String>()
+        .to_uppercase();
+    let prefix = if base.is_empty() { "CAT".to_string() } else { base };
+    for idx in 1..10_000 {
+        let candidate = if idx == 1 {
+            prefix.clone()
+        } else {
+            format!("{}-{}", prefix, idx)
+        };
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM library_categories WHERE school_id = ?1 AND LOWER(COALESCE(code, '')) = LOWER(?2)",
+                rusqlite::params![school_id, candidate],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return candidate;
+        }
+    }
+    uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+}
+
+pub fn import_library_batch_conn(
+    conn: &mut Connection,
+    school_id: &str,
+    rows: &[LibraryBookImportRow],
+    duplicate_mode: &str,
+) -> Result<BatchImportReport, String> {
+    crate::auth_guard::authorize(
+        conn,
+        school_id,
+        &["DIRECTION", "SECRETAIRE", "BIBLIOTHECAIRE"],
+    )?;
+    let update_duplicates = duplicate_mode.trim().eq_ignore_ascii_case("update");
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Impossible de démarrer la transaction bibliothèque : {}", e))?;
+
+    let mut report = BatchImportReport::default();
+    let now = now_iso();
+    let acq_date = today();
+
+    for row in rows {
+        let title = row.title.trim().to_string();
+        if title.is_empty() {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label: "Ligne incomplète".to_string(),
+                reason: "Titre de l'ouvrage obligatoire.".to_string(),
+            });
+            continue;
+        }
+
+        let isbn = opt_clean(row.isbn.as_deref());
+        let author = opt_clean(row.author.as_deref());
+        let cat_name = opt_clean(row.category_name.as_deref());
+        let publisher = opt_clean(row.publisher.as_deref());
+        let language = opt_clean(row.language.as_deref());
+        let edition = opt_clean(row.edition.as_deref());
+        let shelf_location = opt_clean(row.shelf_location.as_deref());
+        let description = opt_clean(row.description.as_deref());
+        let is_reference = row.is_reference.unwrap_or(false);
+        let copies_count = row.copies_count.unwrap_or(1).max(0);
+
+        let category_id: Option<String> = if let Some(cname) = cat_name {
+            let existing_cat: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM library_categories WHERE school_id = ?1 AND LOWER(TRIM(name)) = LOWER(?2) LIMIT 1",
+                    rusqlite::params![school_id, cname],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(cid) = existing_cat {
+                Some(cid)
+            } else {
+                let cid = uuid::Uuid::new_v4().to_string();
+                let code = next_category_code(&tx, school_id, &cname);
+                tx.execute(
+                    "INSERT INTO library_categories (id, school_id, name, code, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    rusqlite::params![cid, school_id, cname, code, now],
+                )
+                .map_err(|e| format!("Erreur création catégorie : {}", e))?;
+                enqueue_entity(&tx, "library_categories", school_id, &cid);
+                report.categories_created += 1;
+                Some(cid)
+            }
+        } else {
+            None
+        };
+
+        let existing_book_id: Option<String> = if let Some(ref code_isbn) = isbn {
+            tx.query_row(
+                "SELECT id FROM library_books WHERE school_id = ?1 AND LOWER(TRIM(COALESCE(isbn, ''))) = LOWER(?2) LIMIT 1",
+                rusqlite::params![school_id, code_isbn],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        }
+        .or_else(|| {
+            let auth_key = author.as_deref().unwrap_or("");
+            tx.query_row(
+                "SELECT id FROM library_books
+                 WHERE school_id = ?1
+                   AND LOWER(TRIM(title)) = LOWER(?2)
+                   AND LOWER(TRIM(COALESCE(author, ''))) = LOWER(?3)
+                 LIMIT 1",
+                rusqlite::params![school_id, title, auth_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+        if let Some(bid) = existing_book_id {
+            if !update_duplicates {
+                report.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "UPDATE library_books SET
+                    category_id = COALESCE(?1, category_id),
+                    isbn = COALESCE(?2, isbn),
+                    title = ?3,
+                    author = COALESCE(?4, author),
+                    publisher = COALESCE(?5, publisher),
+                    publication_year = COALESCE(?6, publication_year),
+                    language = COALESCE(?7, language),
+                    edition = COALESCE(?8, edition),
+                    pages = COALESCE(?9, pages),
+                    description = COALESCE(?10, description),
+                    shelf_location = COALESCE(?11, shelf_location),
+                    is_reference = ?12,
+                    updated_at = ?13
+                 WHERE id = ?14 AND school_id = ?15",
+                rusqlite::params![
+                    category_id,
+                    isbn,
+                    title,
+                    author,
+                    publisher,
+                    row.publication_year,
+                    language,
+                    edition,
+                    row.pages,
+                    description,
+                    shelf_location,
+                    if is_reference { 1i64 } else { 0i64 },
+                    now,
+                    bid,
+                    school_id
+                ],
+            )
+            .map_err(|e| format!("Erreur mise à jour ouvrage : {}", e))?;
+            enqueue_entity(&tx, "library_books", school_id, &bid);
+            report.updated += 1;
+        } else {
+            let bid = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO library_books
+                    (id, school_id, category_id, isbn, title, author, publisher, publication_year,
+                     language, edition, pages, description, shelf_location, is_reference, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+                rusqlite::params![
+                    bid,
+                    school_id,
+                    category_id,
+                    isbn,
+                    title,
+                    author,
+                    publisher,
+                    row.publication_year,
+                    language,
+                    edition,
+                    row.pages,
+                    description,
+                    shelf_location,
+                    if is_reference { 1i64 } else { 0i64 },
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erreur création ouvrage : {}", e))?;
+            enqueue_entity(&tx, "library_books", school_id, &bid);
+            report.created += 1;
+
+            for _ in 0..copies_count {
+                let cid = uuid::Uuid::new_v4().to_string();
+                let inv_code = next_inventory_code(&tx, school_id, "BIB");
+                tx.execute(
+                    "INSERT INTO library_copies
+                        (id, school_id, book_id, inventory_code, barcode, status, condition,
+                         acquisition_date, location, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4, 'DISPONIBLE', 'Bon', ?5, ?6, ?7, ?7)",
+                    rusqlite::params![cid, school_id, bid, inv_code, acq_date, shelf_location, now],
+                )
+                .map_err(|e| format!("Erreur création exemplaire : {}", e))?;
+                enqueue_entity(&tx, "library_copies", school_id, &cid);
+                report.copies_created += 1;
+            }
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Erreur validation transaction bibliothèque : {}", e))?;
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn import_library_batch(
+    school_id: String,
+    rows: Vec<LibraryBookImportRow>,
+    duplicate_mode: String,
+    state: State<'_, DbState>,
+) -> Result<BatchImportReport, String> {
+    let mut conn = state
+        .0
+        .lock()
+        .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
+    import_library_batch_conn(&mut conn, &school_id, &rows, &duplicate_mode)
 }
 
 /// Empreinte stable d'un titre : sert à générer un ISBN lisible et unique.

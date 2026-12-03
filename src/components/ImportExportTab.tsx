@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  BookMarked,
   BookOpen,
   CheckCircle2,
   Download,
   FileSpreadsheet,
   GraduationCap,
   Layers,
+  Receipt,
   RefreshCw,
   Upload,
   UserCog,
@@ -19,11 +21,15 @@ import { useYear } from '../contexts/YearContext';
 import {
   buildClassesExportBase64,
   buildErrorReportBase64,
+  buildFeesExportBase64,
+  buildLibraryExportBase64,
   buildStaffExportBase64,
   buildStudentsExportBase64,
   buildSubjectsExportBase64,
   buildTemplateWorkbookBase64,
   validateClassImportRows,
+  validateFeeImportRows,
+  validateLibraryImportRows,
   validateStaffImportRows,
   validateStudentImportRows,
   validateSubjectImportRows,
@@ -31,10 +37,15 @@ import {
   type ClassImportRow,
   type DuplicateMode,
   type ExistingClassSummary,
+  type ExistingFeeSummary,
+  type ExistingLibraryBookSummary,
+  type ExistingLibraryCategorySummary,
   type ExistingStaffSummary,
   type ExistingStudentSummary,
   type ExistingSubjectClassSummary,
+  type FeeImportRow,
   type ImportModuleKey,
+  type LibraryBookImportRow,
   type PreviewEntry,
   type StaffImportRow,
   type StructureReferences,
@@ -90,6 +101,24 @@ const MODULE_META: Record<
     description: "Fiches élèves, contacts tuteurs et inscription dans la classe de l'année active.",
     exportTargetLabel: 'des élèves',
   },
+  fees: {
+    label: 'Tarifs',
+    requiresYear: true,
+    templateFileName: 'Modele_Import_Tarifs_Orion.xlsx',
+    exportPrefix: 'Export_Tarifs',
+    titlePrefix: 'Tarifs & Frais scolaires',
+    description: "Frais de scolarité et tarifs par portée (toute l'école, classe ou niveau).",
+    exportTargetLabel: 'des tarifs',
+  },
+  library: {
+    label: 'Bibliothèque',
+    requiresYear: false,
+    templateFileName: 'Modele_Import_Bibliotheque_Orion.xlsx',
+    exportPrefix: 'Export_Bibliotheque',
+    titlePrefix: 'Catalogue Bibliothèque',
+    description: 'Ouvrages, catégories créées automatiquement et génération des exemplaires.',
+    exportTargetLabel: 'du catalogue bibliothèque',
+  },
 };
 
 function triggerBrowserBase64Download(fileName: string, base64Content: string) {
@@ -141,6 +170,8 @@ export default function ImportExportTab() {
   const [classesData, setClassesData] = useState<ExistingClassSummary[]>([]);
   const [classSubjectsData, setClassSubjectsData] = useState<ExistingSubjectClassSummary[]>([]);
   const [studentsData, setStudentsData] = useState<ExistingStudentSummary[]>([]);
+  const [feesData, setFeesData] = useState<ExistingFeeSummary[]>([]);
+  const [libraryBooksData, setLibraryBooksData] = useState<ExistingLibraryBookSummary[]>([]);
   const [refs, setRefs] = useState<StructureReferences>({});
   const [loadingContext, setLoadingContext] = useState(false);
 
@@ -149,6 +180,8 @@ export default function ImportExportTab() {
   const [classesPreview, setClassesPreview] = useState<PreviewEntry<ClassImportRow>[]>([]);
   const [subjectsPreview, setSubjectsPreview] = useState<PreviewEntry<SubjectImportRow>[]>([]);
   const [studentsPreview, setStudentsPreview] = useState<PreviewEntry<StudentImportRow>[]>([]);
+  const [feesPreview, setFeesPreview] = useState<PreviewEntry<FeeImportRow>[]>([]);
+  const [libraryPreview, setLibraryPreview] = useState<PreviewEntry<LibraryBookImportRow>[]>([]);
 
   const [busyAction, setBusyAction] = useState<'template' | 'export' | 'import' | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -165,16 +198,23 @@ export default function ImportExportTab() {
     if (!schoolId) return;
     setLoadingContext(true);
     try {
-      const [staffList, sections, levels, series] = await Promise.all([
+      const [staffList, sections, levels, series, libCats, libBooks] = await Promise.all([
         invoke<Array<Record<string, any>>>('get_staff', { schoolId, includePhotos: false }).catch(() => []),
         invoke<Array<{ id: string; name: string }>>('get_sections', { schoolId }).catch(() => []),
         invoke<Array<{ id: string; section_id: string; name: string }>>('get_levels', { schoolId }).catch(() => []),
         invoke<Array<{ id: string; level_id: string; name: string }>>('get_series', { schoolId }).catch(() => []),
+        invoke<ExistingLibraryCategorySummary[]>('get_library_categories', { schoolId }).catch(() => []),
+        invoke<ExistingLibraryBookSummary[]>('get_library_books', {
+          schoolId,
+          categoryId: null,
+          search: null,
+        }).catch(() => []),
       ]);
       setStaffData(staffList);
+      setLibraryBooksData(libBooks);
 
       if (selectedYear?.id) {
-        const [cls, subCls, studs] = await Promise.all([
+        const [cls, subCls, studs, fees] = await Promise.all([
           invoke<ExistingClassSummary[]>('get_classes', {
             schoolId,
             academicYearId: selectedYear.id,
@@ -187,27 +227,35 @@ export default function ImportExportTab() {
             schoolId,
             academicYearId: selectedYear.id,
           }).catch(() => []),
+          invoke<ExistingFeeSummary[]>('get_fee_structures', {
+            schoolId,
+            academicYearId: selectedYear.id,
+          }).catch(() => []),
         ]);
         setClassesData(cls);
         setClassSubjectsData(subCls);
         setStudentsData(studs);
+        setFeesData(fees);
         setRefs({
           sections,
           levels,
           series,
           classes: cls.map((c) => ({ id: c.id, name: c.name })),
           staff: staffList as ExistingStaffSummary[],
+          libraryCategories: libCats,
         });
       } else {
         setClassesData([]);
         setClassSubjectsData([]);
         setStudentsData([]);
+        setFeesData([]);
         setRefs({
           sections,
           levels,
           series,
           classes: [],
           staff: staffList as ExistingStaffSummary[],
+          libraryCategories: libCats,
         });
       }
     } finally {
@@ -225,6 +273,8 @@ export default function ImportExportTab() {
     setClassesPreview([]);
     setSubjectsPreview([]);
     setStudentsPreview([]);
+    setFeesPreview([]);
+    setLibraryPreview([]);
     setLastReport(null);
     setBanner(null);
     setFilterStatus('all');
@@ -294,9 +344,15 @@ export default function ImportExportTab() {
       } else if (selectedModule === 'subjects') {
         b64 = buildSubjectsExportBase64(classSubjectsData, refs);
         exportedCount = classSubjectsData.length;
-      } else {
+      } else if (selectedModule === 'students') {
         b64 = buildStudentsExportBase64(studentsData);
         exportedCount = studentsData.length;
+      } else if (selectedModule === 'fees') {
+        b64 = buildFeesExportBase64(feesData);
+        exportedCount = feesData.length;
+      } else {
+        b64 = buildLibraryExportBase64(libraryBooksData);
+        exportedCount = libraryBooksData.length;
       }
       const targetName = `${MODULE_META[selectedModule].exportPrefix}_${dateTag}.xlsx`;
       const saved = await saveExcelFile(targetName, b64);
@@ -338,6 +394,8 @@ export default function ImportExportTab() {
       setClassesPreview([]);
       setSubjectsPreview([]);
       setStudentsPreview([]);
+      setFeesPreview([]);
+      setLibraryPreview([]);
 
       let parsedLength = 0;
       if (selectedModule === 'staff') {
@@ -352,9 +410,17 @@ export default function ImportExportTab() {
         const preview = validateSubjectImportRows(buffer, classesData, classSubjectsData, staffRefs);
         setSubjectsPreview(preview);
         parsedLength = preview.length;
-      } else {
+      } else if (selectedModule === 'students') {
         const preview = validateStudentImportRows(buffer, studentsData, classesData);
         setStudentsPreview(preview);
+        parsedLength = preview.length;
+      } else if (selectedModule === 'fees') {
+        const preview = validateFeeImportRows(buffer, feesData, classesData);
+        setFeesPreview(preview);
+        parsedLength = preview.length;
+      } else {
+        const preview = validateLibraryImportRows(buffer, libraryBooksData);
+        setLibraryPreview(preview);
         parsedLength = preview.length;
       }
 
@@ -377,6 +443,8 @@ export default function ImportExportTab() {
     | PreviewEntry<ClassImportRow>
     | PreviewEntry<SubjectImportRow>
     | PreviewEntry<StudentImportRow>
+    | PreviewEntry<FeeImportRow>
+    | PreviewEntry<LibraryBookImportRow>
   > =
     selectedModule === 'staff'
       ? staffPreview
@@ -384,7 +452,11 @@ export default function ImportExportTab() {
         ? classesPreview
         : selectedModule === 'subjects'
           ? subjectsPreview
-          : studentsPreview;
+          : selectedModule === 'students'
+            ? studentsPreview
+            : selectedModule === 'fees'
+              ? feesPreview
+              : libraryPreview;
 
   const createCount = activePreview.filter((r) => r.status === 'create').length;
   const updateCount = activePreview.filter((r) => r.status === 'update').length;
@@ -431,11 +503,24 @@ export default function ImportExportTab() {
           rows: subjectsPreview.filter((r) => r.status !== 'error').map((r) => r.data),
           duplicateMode,
         });
-      } else {
+      } else if (selectedModule === 'students') {
         report = await invoke<BatchImportReport>('import_students_batch', {
           schoolId,
           academicYearId: selectedYear!.id,
           rows: studentsPreview.filter((r) => r.status !== 'error').map((r) => r.data),
+          duplicateMode,
+        });
+      } else if (selectedModule === 'fees') {
+        report = await invoke<BatchImportReport>('import_fees_batch', {
+          schoolId,
+          academicYearId: selectedYear!.id,
+          rows: feesPreview.filter((r) => r.status !== 'error').map((r) => r.data),
+          duplicateMode,
+        });
+      } else {
+        report = await invoke<BatchImportReport>('import_library_batch', {
+          schoolId,
+          rows: libraryPreview.filter((r) => r.status !== 'error').map((r) => r.data),
           duplicateMode,
         });
       }
@@ -456,6 +541,11 @@ export default function ImportExportTab() {
         extraDetails = ` (${report.subjects_created} matière(s) ajoutée(s) au catalogue)`;
       } else if (selectedModule === 'students' && (report.enrollments_created ?? 0) > 0) {
         extraDetails = ` (${report.enrollments_created} inscription(s) créée(s))`;
+      } else if (
+        selectedModule === 'library' &&
+        ((report.categories_created ?? 0) > 0 || (report.copies_created ?? 0) > 0)
+      ) {
+        extraDetails = ` (${report.categories_created ?? 0} catégorie(s), ${report.copies_created ?? 0} exemplaire(s) créé(s))`;
       }
 
       setBanner({
@@ -525,6 +615,18 @@ export default function ImportExportTab() {
                   label: 'Élèves',
                   count: selectedYear ? studentsData.length : '—',
                   icon: GraduationCap,
+                },
+                {
+                  key: 'fees',
+                  label: 'Tarifs',
+                  count: selectedYear ? feesData.length : '—',
+                  icon: Receipt,
+                },
+                {
+                  key: 'library',
+                  label: 'Bibliothèque',
+                  count: libraryBooksData.length,
+                  icon: BookMarked,
                 },
               ] as const
             ).map(({ key, label, count, icon: Icon }) => (
@@ -803,6 +905,22 @@ export default function ImportExportTab() {
                         <th className="px-3.5 py-2.5 font-medium">Classe</th>
                       </>
                     )}
+                    {selectedModule === 'fees' && (
+                      <>
+                        <th className="px-3.5 py-2.5 font-medium">Libellé</th>
+                        <th className="px-3.5 py-2.5 font-medium">Montant</th>
+                        <th className="px-3.5 py-2.5 font-medium">Portée / Cible</th>
+                        <th className="px-3.5 py-2.5 font-medium">Échéance</th>
+                      </>
+                    )}
+                    {selectedModule === 'library' && (
+                      <>
+                        <th className="px-3.5 py-2.5 font-medium">ISBN</th>
+                        <th className="px-3.5 py-2.5 font-medium">Titre</th>
+                        <th className="px-3.5 py-2.5 font-medium">Auteur · Catégorie</th>
+                        <th className="px-3.5 py-2.5 font-medium">Exemplaires</th>
+                      </>
+                    )}
                     <th className="px-3.5 py-2.5 font-medium">Détail</th>
                   </tr>
                 </thead>
@@ -905,6 +1023,50 @@ export default function ImportExportTab() {
                               </td>
                               <td className="px-3.5 py-2.5 text-[#787774]">
                                 {st.class_name || '—'}
+                              </td>
+                            </>
+                          );
+                        })()}
+                      {selectedModule === 'fees' &&
+                        (() => {
+                          const f = (entry as PreviewEntry<FeeImportRow>).data;
+                          return (
+                            <>
+                              <td className="px-3.5 py-2.5 font-medium text-[#37352f]">
+                                {f.name || '—'}
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono text-[12px] text-[#37352f]">
+                                {f.amount > 0 ? `${f.amount.toLocaleString('fr-FR')} F` : '—'}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-[#787774]">
+                                {f.applies_to === 'CLASS'
+                                  ? `Classe : ${f.class_name || '—'}`
+                                  : f.applies_to === 'LEVEL'
+                                    ? `Niveau : ${f.level || '—'}`
+                                    : 'Toute l’école'}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-[#787774]">
+                                {f.due_date || '—'}
+                              </td>
+                            </>
+                          );
+                        })()}
+                      {selectedModule === 'library' &&
+                        (() => {
+                          const b = (entry as PreviewEntry<LibraryBookImportRow>).data;
+                          return (
+                            <>
+                              <td className="px-3.5 py-2.5 font-mono text-[12px] text-[#787774]">
+                                {b.isbn || '—'}
+                              </td>
+                              <td className="px-3.5 py-2.5 font-medium text-[#37352f]">
+                                {b.title || '—'}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-[#787774]">
+                                {[b.author, b.category_name].filter(Boolean).join(' · ') || '—'}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-[#787774]">
+                                {b.copies_count} ex.
                               </td>
                             </>
                           );

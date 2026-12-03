@@ -9755,6 +9755,8 @@ pub struct BatchImportReport {
     pub series_created: usize,
     pub subjects_created: usize,
     pub enrollments_created: usize,
+    pub categories_created: usize,
+    pub copies_created: usize,
     pub errors: Vec<ImportRowError>,
 }
 
@@ -11096,6 +11098,208 @@ pub fn import_students_batch(
         .lock()
         .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
     import_students_batch_conn(&mut conn, &school_id, &academic_year_id, &rows, &duplicate_mode)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FeeImportRow {
+    pub row_number: usize,
+    pub name: String,
+    pub amount: i64,
+    pub fee_type: Option<String>,
+    pub applies_to: Option<String>,
+    pub class_name: Option<String>,
+    pub level: Option<String>,
+    pub due_date: Option<String>,
+    pub is_mandatory: Option<bool>,
+}
+
+pub fn import_fees_batch_conn(
+    conn: &mut rusqlite::Connection,
+    school_id: &str,
+    academic_year_id: &str,
+    rows: &[FeeImportRow],
+    duplicate_mode: &str,
+) -> Result<BatchImportReport, String> {
+    crate::auth_guard::authorize(conn, school_id, &["DIRECTION", "COMPTABLE"])?;
+    ensure_year_is_open(conn, school_id, academic_year_id)?;
+    let update_duplicates = duplicate_mode.trim().eq_ignore_ascii_case("update");
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Impossible de démarrer la transaction d'import tarifs : {}", e))?;
+
+    let mut report = BatchImportReport::default();
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for row in rows {
+        let name = row.name.trim().to_string();
+        if name.is_empty() {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label: "Ligne incomplète".to_string(),
+                reason: "Libellé du tarif obligatoire.".to_string(),
+            });
+            continue;
+        }
+        if row.amount <= 0 {
+            report.errors.push(ImportRowError {
+                row_number: row.row_number,
+                label: name,
+                reason: "Le montant doit être supérieur à 0.".to_string(),
+            });
+            continue;
+        }
+
+        let raw_scope = row
+            .applies_to
+            .as_deref()
+            .unwrap_or("ALL")
+            .trim()
+            .to_uppercase();
+        let applies_to = match raw_scope.as_str() {
+            "ALL" | "TOUS" | "TOUT" | "ECOLE" | "GENERAL" | "" => "ALL".to_string(),
+            "CLASS" | "CLASSE" => "CLASS".to_string(),
+            "LEVEL" | "NIVEAU" => "LEVEL".to_string(),
+            other => {
+                report.errors.push(ImportRowError {
+                    row_number: row.row_number,
+                    label: name,
+                    reason: format!("Portée invalide ({}), attendu ALL, CLASS ou LEVEL.", other),
+                });
+                continue;
+            }
+        };
+
+        let mut class_id: Option<String> = None;
+        let mut level: Option<String> = None;
+
+        if applies_to == "CLASS" {
+            let Some(cname) = clean_opt(row.class_name.as_deref()) else {
+                report.errors.push(ImportRowError {
+                    row_number: row.row_number,
+                    label: name,
+                    reason: "Nom de classe requis lorsque Portée = CLASS.".to_string(),
+                });
+                continue;
+            };
+            let found_cid: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM classes WHERE school_id = ?1 AND academic_year_id = ?2 AND LOWER(TRIM(name)) = LOWER(?3) LIMIT 1",
+                    rusqlite::params![school_id, academic_year_id, cname],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(cid) = found_cid else {
+                report.errors.push(ImportRowError {
+                    row_number: row.row_number,
+                    label: name,
+                    reason: format!("Classe introuvable pour cette année ({}).", cname),
+                });
+                continue;
+            };
+            class_id = Some(cid);
+        } else if applies_to == "LEVEL" {
+            let Some(lvl) = clean_opt(row.level.as_deref()) else {
+                report.errors.push(ImportRowError {
+                    row_number: row.row_number,
+                    label: name,
+                    reason: "Niveau requis lorsque Portée = LEVEL.".to_string(),
+                });
+                continue;
+            };
+            level = Some(lvl);
+        }
+
+        let fee_type = clean_opt(row.fee_type.as_deref())
+            .map(|s| s.to_uppercase())
+            .unwrap_or_else(|| "SCOLARITE".to_string());
+        let due_date = clean_opt(row.due_date.as_deref());
+        let is_mandatory = row.is_mandatory.unwrap_or(true);
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM fee_structures
+                 WHERE school_id = ?1
+                   AND academic_year_id = ?2
+                   AND LOWER(TRIM(name)) = LOWER(?3)
+                   AND applies_to = ?4
+                   AND COALESCE(class_id, '') = ?5
+                   AND LOWER(TRIM(COALESCE(level, ''))) = LOWER(?6)
+                 LIMIT 1",
+                rusqlite::params![
+                    school_id,
+                    academic_year_id,
+                    name,
+                    applies_to,
+                    class_id.as_deref().unwrap_or(""),
+                    level.as_deref().unwrap_or("")
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(eid) = existing_id {
+            if !update_duplicates {
+                report.skipped += 1;
+                continue;
+            }
+            tx.execute(
+                "UPDATE fee_structures SET amount = ?1, fee_type = ?2, due_date = ?3, is_mandatory = ?4, updated_at = ?5
+                 WHERE id = ?6 AND school_id = ?7",
+                rusqlite::params![row.amount, fee_type, due_date, is_mandatory, now, eid, school_id],
+            )
+            .map_err(|e| format!("Erreur mise à jour tarif : {}", e))?;
+            enqueue_entity(&tx, "fee_structures", school_id, &eid);
+            report.updated += 1;
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO fee_structures (
+                    id, school_id, academic_year_id, name, amount, fee_type,
+                    applies_to, class_id, level, due_date, is_mandatory, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                rusqlite::params![
+                    id,
+                    school_id,
+                    academic_year_id,
+                    name,
+                    row.amount,
+                    fee_type,
+                    applies_to,
+                    class_id,
+                    level,
+                    due_date,
+                    is_mandatory,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Erreur création tarif : {}", e))?;
+            enqueue_entity(&tx, "fee_structures", school_id, &id);
+            report.created += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Erreur validation transaction import tarifs : {}", e))?;
+
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn import_fees_batch(
+    school_id: String,
+    academic_year_id: String,
+    rows: Vec<FeeImportRow>,
+    duplicate_mode: String,
+    state: State<'_, DbState>,
+) -> Result<BatchImportReport, String> {
+    let mut conn = state
+        .0
+        .lock()
+        .map_err(|_| "Impossible de verrouiller la base de données".to_string())?;
+    import_fees_batch_conn(&mut conn, &school_id, &academic_year_id, &rows, &duplicate_mode)
 }
 
 // Les opérations Auth admin (création / suppression / liste / MAJ)
@@ -15844,5 +16048,198 @@ mod import_tests {
             )
             .unwrap();
         assert_eq!(updated_class, "5ème A");
+    }
+
+    #[test]
+    fn test_import_fees_batch_creates_updates_and_validates_class_scope() {
+        let _guard = crate::auth_guard::lock_test_session();
+        let mut conn = setup_import_db();
+
+        import_classes_batch_conn(
+            &mut conn,
+            "school-imp",
+            "ay-imp",
+            &[ClassImportRow {
+                row_number: 2,
+                name: "6ème A".to_string(),
+                section_name: Some("Collège".to_string()),
+                level_name: Some("6ème".to_string()),
+                series_name: None,
+                homeroom_teacher_ref: None,
+            }],
+            "skip",
+        )
+        .unwrap();
+
+        let rows = vec![
+            FeeImportRow {
+                row_number: 2,
+                name: "Inscription".to_string(),
+                amount: 15000,
+                fee_type: Some("INSCRIPTION".to_string()),
+                applies_to: Some("ALL".to_string()),
+                class_name: None,
+                level: None,
+                due_date: Some("2026-10-15".to_string()),
+                is_mandatory: Some(true),
+            },
+            FeeImportRow {
+                row_number: 3,
+                name: "Scolarité 6ème".to_string(),
+                amount: 45000,
+                fee_type: Some("SCOLARITE".to_string()),
+                applies_to: Some("CLASS".to_string()),
+                class_name: Some("6ème A".to_string()),
+                level: None,
+                due_date: None,
+                is_mandatory: Some(true),
+            },
+            FeeImportRow {
+                row_number: 4,
+                name: "Tarif Invalide".to_string(),
+                amount: 20000,
+                fee_type: None,
+                applies_to: Some("CLASS".to_string()),
+                class_name: Some("Classe Inconnue".to_string()),
+                level: None,
+                due_date: None,
+                is_mandatory: Some(true),
+            },
+        ];
+
+        let report = import_fees_batch_conn(&mut conn, "school-imp", "ay-imp", &rows, "skip").unwrap();
+        assert_eq!(report.created, 2);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].reason.contains("introuvable"));
+
+        let queued_fees: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pending_mutations WHERE entity_type = 'fee_structures'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_fees, 2);
+
+        let update_report = import_fees_batch_conn(
+            &mut conn,
+            "school-imp",
+            "ay-imp",
+            &[FeeImportRow {
+                row_number: 2,
+                name: "Inscription".to_string(),
+                amount: 18000,
+                fee_type: Some("INSCRIPTION".to_string()),
+                applies_to: Some("ALL".to_string()),
+                class_name: None,
+                level: None,
+                due_date: Some("2026-10-30".to_string()),
+                is_mandatory: Some(false),
+            }],
+            "update",
+        )
+        .unwrap();
+        assert_eq!(update_report.updated, 1);
+
+        let new_amount: i64 = conn
+            .query_row(
+                "SELECT amount FROM fee_structures WHERE name = 'Inscription'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_amount, 18000);
+    }
+
+    #[test]
+    fn test_import_library_batch_creates_categories_books_copies_and_updates() {
+        let _guard = crate::auth_guard::lock_test_session();
+        let mut conn = setup_import_db();
+
+        let rows = vec![
+            crate::library::LibraryBookImportRow {
+                row_number: 2,
+                title: "Les Misérables".to_string(),
+                isbn: Some("9782253096337".to_string()),
+                author: Some("Victor Hugo".to_string()),
+                category_name: Some("Roman Classique".to_string()),
+                publisher: Some("Gallimard".to_string()),
+                publication_year: Some(1862),
+                language: Some("Français".to_string()),
+                edition: Some("Poche".to_string()),
+                pages: Some(512),
+                shelf_location: Some("A-1".to_string()),
+                is_reference: Some(false),
+                copies_count: Some(3),
+                description: None,
+            },
+            crate::library::LibraryBookImportRow {
+                row_number: 3,
+                title: "Dictionnaire Larousse".to_string(),
+                isbn: None,
+                author: Some("Collectif".to_string()),
+                category_name: Some("Roman Classique".to_string()),
+                publisher: None,
+                publication_year: Some(2025),
+                language: Some("Français".to_string()),
+                edition: None,
+                pages: Some(1800),
+                shelf_location: Some("REF-1".to_string()),
+                is_reference: Some(true),
+                copies_count: Some(2),
+                description: Some("Consultation sur place uniquement".to_string()),
+            },
+        ];
+
+        let report =
+            crate::library::import_library_batch_conn(&mut conn, "school-imp", &rows, "skip")
+                .unwrap();
+        assert_eq!(report.created, 2);
+        assert_eq!(report.categories_created, 1);
+        assert_eq!(report.copies_created, 5);
+        assert_eq!(report.errors.len(), 0);
+
+        let copies: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM library_copies WHERE school_id = 'school-imp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(copies, 5);
+
+        let update_report = crate::library::import_library_batch_conn(
+            &mut conn,
+            "school-imp",
+            &[crate::library::LibraryBookImportRow {
+                row_number: 2,
+                title: "Les Misérables (Édition intégrale)".to_string(),
+                isbn: Some("9782253096337".to_string()),
+                author: Some("Victor Hugo".to_string()),
+                category_name: Some("Roman Classique".to_string()),
+                publisher: Some("Gallimard".to_string()),
+                publication_year: Some(1862),
+                language: Some("Français".to_string()),
+                edition: Some("Folio".to_string()),
+                pages: Some(520),
+                shelf_location: Some("A-2".to_string()),
+                is_reference: Some(false),
+                copies_count: Some(3),
+                description: None,
+            }],
+            "update",
+        )
+        .unwrap();
+        assert_eq!(update_report.updated, 1);
+        assert_eq!(update_report.copies_created, 0);
+
+        let total_copies_after_update: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM library_copies WHERE school_id = 'school-imp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total_copies_after_update, 5);
     }
 }

@@ -161,6 +161,8 @@ pub fn run() {
             commands::import_subjects_batch,
             commands::get_students_export,
             commands::import_students_batch,
+            commands::import_fees_batch,
+            library::import_library_batch,
             // ── Tableau de bord ──
             commands::get_school_dashboard_stats,
             commands::get_current_user_profile,
