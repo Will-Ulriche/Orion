@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { RefreshCw, ShieldOff, Clock, Ban, AlertTriangle, Key, CheckCircle, LogIn } from 'lucide-react';
 import { useAuth, shouldBypassLicenseGate, AuthErrorScreen } from '../contexts/AuthContext';
@@ -112,6 +112,35 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
   const [activationError, setActivationError] = useState('');
   const [activationSuccess, setActivationSuccess] = useState('');
   const [showActivation, setShowActivation] = useState(false);
+  const statusRef = useRef<CheckStatus>('checking');
+
+  useEffect(() => {
+    statusRef.current = checkStatus;
+  }, [checkStatus]);
+
+  const commitStatus = useCallback((
+    nextStatus: CheckStatus,
+    nextLicense: LicenseInfo | null,
+    nextError: string,
+    silent: boolean,
+  ) => {
+    const previousStatus = statusRef.current;
+    const hadAccess = previousStatus === 'valid' || previousStatus === 'offline_grace';
+    if (silent && hadAccess) {
+      if (nextStatus === 'verification_error') {
+        console.warn('[LicenseGuard] Vérification en arrière-plan impossible ; accès maintenu.', nextError);
+        return;
+      }
+      if (nextStatus === previousStatus) {
+        if (nextLicense) setLicenseInfo(nextLicense);
+        return;
+      }
+    }
+    statusRef.current = nextStatus;
+    setCheckStatus(nextStatus);
+    setLicenseInfo(nextLicense);
+    setVerificationError(nextError);
+  }, []);
 
   // Notifier les composants (ex: YearContext, tableaux de bord) dès que la licence locale
   // vient d'être validée et sauvegardée dans SQLite.
@@ -122,13 +151,17 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
   }, [checkStatus]);
 
   // ── Vérification ────────────────────────────────────────────
-  const checkLicense = useCallback(async () => {
+  const checkLicense = useCallback(async (options?: { background?: boolean }) => {
     // Le SUPER_ADMIN ne fait jamais de vérification de licence.
     // En cas d'erreur de chargement des rôles, aucun appel n'est effectué non plus.
     if (!user || isSuperAdmin || authError) return;
 
-    setCheckStatus('checking');
-    setVerificationError('');
+    const silent = Boolean(options?.background) && (statusRef.current === 'valid' || statusRef.current === 'offline_grace');
+    if (!silent) {
+      statusRef.current = 'checking';
+      setCheckStatus('checking');
+      setVerificationError('');
+    }
 
     // Déterminer le school_id réel (accessible aussi en catch)
     let targetId = schoolId;
@@ -143,17 +176,14 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
       try {
         const offlineLicense = await verifyOfflineLicenseToken(targetId);
         if (offlineLicense) {
-          setLicenseInfo(offlineLicense);
-          setCheckStatus('valid');
+          commitStatus('valid', offlineLicense, '', silent);
           return;
         }
-        setLicenseInfo(null);
-        setCheckStatus('missing');
+        commitStatus('missing', null, '', silent);
         return;
       } catch (localErr: any) {
         console.error('[LicenseGuard] Erreur contrôle jeton local:', localErr);
-        setVerificationError(localErr?.message || 'Erreur lors du contrôle de la licence locale.');
-        setCheckStatus('verification_error');
+        commitStatus('verification_error', null, localErr?.message || 'Erreur lors du contrôle de la licence locale.', silent);
         return;
       }
     }
@@ -192,9 +222,7 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
         try {
           deviceInfo = await fetchDeviceInfo(invoke);
         } catch (devErr: any) {
-          setLicenseInfo(validCloud);
-          setVerificationError(devErr?.message || 'Identifiant machine indisponible : vérification de la licence impossible.');
-          setCheckStatus('verification_error');
+          commitStatus('verification_error', validCloud, devErr?.message || 'Identifiant machine indisponible : vérification de la licence impossible.', silent);
           return;
         }
 
@@ -265,17 +293,14 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
         if (!tokenVerified && tokenFailureAllowedOffline) {
           const offlineLicense = await verifyOfflineLicenseToken(targetId);
           if (offlineLicense) {
-            setLicenseInfo(offlineLicense);
-            setCheckStatus('offline_grace');
+            commitStatus('offline_grace', offlineLicense, '', silent);
             return;
           }
         }
 
         if (!tokenVerified || !issuedToken) {
           // Ne jamais supprimer injustement une licence pourtant valide en cas d'erreur technique.
-          setLicenseInfo(validCloud);
-          setVerificationError(tokenFailureMessage || 'Échec de vérification du jeton de licence.');
-          setCheckStatus('verification_error');
+          commitStatus('verification_error', validCloud, tokenFailureMessage || 'Échec de vérification du jeton de licence.', silent);
           return;
         }
 
@@ -286,39 +311,37 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
           });
 
           localStorage.setItem(LS_LIC_TOKEN, issuedToken);
-          setLicenseInfo(validCloud);
-          setCheckStatus('valid');
+          commitStatus('valid', validCloud, '', silent);
           return;
         } catch (error: any) {
           console.error(
             '[LicenseGuard] Échec de persistance SQLite:',
             error
           );
-          setVerificationError(
-            `Impossible d'enregistrer la licence localement : ${
-              error?.message || String(error)
-            }`
+          commitStatus(
+            'verification_error',
+            validCloud,
+            `Impossible d'enregistrer la licence localement : ${error?.message || String(error)}`,
+            silent,
           );
-          setCheckStatus('verification_error');
           return;
         }
       }
 
       if (currentRecord) {
-        setLicenseInfo(currentRecord);
         // Réponse cloud sans licence courante valide : purger le token hors ligne.
         localStorage.removeItem(LS_LIC_TOKEN);
-        if (verdict === 'suspended') { setCheckStatus('suspended'); return; }
-        if (verdict === 'revoked') { setCheckStatus('revoked'); return; }
-        if (verdict === 'expired') { setCheckStatus('expired'); return; }
-        if (verdict === 'future') { setCheckStatus('future'); return; }
-        setCheckStatus('missing');
+        if (verdict === 'suspended') { commitStatus('suspended', currentRecord, '', silent); return; }
+        if (verdict === 'revoked') { commitStatus('revoked', currentRecord, '', silent); return; }
+        if (verdict === 'expired') { commitStatus('expired', currentRecord, '', silent); return; }
+        if (verdict === 'future') { commitStatus('future', currentRecord, '', silent); return; }
+        commitStatus('missing', currentRecord, '', silent);
         return;
       }
 
       // Aucune licence courante : l'historique (même ACTIVE) ne sert jamais de repli.
       localStorage.removeItem(LS_LIC_TOKEN);
-      setCheckStatus('missing');
+      commitStatus('missing', null, '', silent);
 
     } catch (err) {
       const classified = classifyLicenseGuardError(err, 'database');
@@ -326,34 +349,36 @@ export default function LicenseGuard({ children }: { children: React.ReactNode }
 
       // Seule une véritable indisponibilité réseau peut ouvrir la grâce hors ligne.
       if (!canUseOfflineGrace(classified.category)) {
-        setVerificationError(classified.message);
-        setCheckStatus('verification_error');
+        commitStatus('verification_error', null, classified.message, silent);
         return;
       }
 
       // [LIC-01B] Réseau inaccessible → validation obligatoire par token RS256 vérifié côté Rust.
       const offlineLicense = await verifyOfflineLicenseToken(targetId);
       if (offlineLicense) {
-        setLicenseInfo(offlineLicense);
-        setCheckStatus('offline_grace');
+        commitStatus('offline_grace', offlineLicense, '', silent);
         return;
       }
-      setCheckStatus('missing');
+      commitStatus('missing', null, '', silent);
     }
-  }, [user, schoolId, isSuperAdmin, authError, isLocalSession]);
+  }, [user, schoolId, isSuperAdmin, authError, isLocalSession, commitStatus]);
 
   useEffect(() => {
     // Le SUPER_ADMIN contourne intégralement
     if (!rolesLoaded || isSuperAdmin || authError) return;
     checkLicense();
-    const timer = setInterval(checkLicense, RECHECK_MS);
+    const timer = setInterval(() => {
+      void checkLicense({ background: true });
+    }, RECHECK_MS);
     return () => clearInterval(timer);
   }, [rolesLoaded, isSuperAdmin, authError, checkLicense]);
 
   // Re-vérifier dès qu'une licence est activée/renouvelée depuis la page Licence
   useEffect(() => {
     if (!rolesLoaded || isSuperAdmin || authError) return;
-    const handler = () => checkLicense();
+    const handler = () => {
+      void checkLicense({ background: true });
+    };
     window.addEventListener('orion:license-updated', handler);
     return () => window.removeEventListener('orion:license-updated', handler);
   }, [rolesLoaded, isSuperAdmin, authError, checkLicense]);

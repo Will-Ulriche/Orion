@@ -42,7 +42,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJCMEExRjM5NDI2MDZCQTUKUldTbGEyQkNPUjhLdTFnQ1ZSUVdpZVBrb0ZyazJhVHFqVEVMa3hDRVdiSEI2QWN1ZnpMTGU1R1EK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDgyRkY0QTFCODQyRDg5MzMKUldRemlTMkVHMHIvZ2dSMm9DbkRsSnowTWR0c1p0RG9HVEF3VXlyTU1XNVBWWWZnRWNJcG1IMFIK",
       "endpoints": [
         "https://github.com/Will-Ulriche/Orion/releases/latest/download/latest.json"
       ]

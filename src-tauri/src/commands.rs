@@ -771,7 +771,7 @@ fn register_device_conn(
     }
 
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(format!("Appareil enregistré : {} ({})", host_name, uid))
+    Ok("Appareil enregistré".to_string())
 }
 
 #[tauri::command]

@@ -141,13 +141,13 @@ test('LIC-02 Frontend : LicenseGuard ne sélectionne plus dans tout l’historiq
   const persistence = guard.slice(guard.indexOf("await invoke('save_license'"));
   const tryBody = persistence.slice(0, persistence.indexOf('catch (error: any)'));
   assert.match(tryBody, /localStorage\.setItem\(LS_LIC_TOKEN, issuedToken\)/);
-  assert.match(tryBody, /setCheckStatus\('valid'\)/);
+  assert.match(tryBody, /(setCheckStatus|commitStatus)\('valid'/);
   assert.match(
     persistence.slice(persistence.indexOf('catch'), persistence.indexOf('catch') + 20),
     /catch \(error: any\)/
   );
   assert.match(persistence, /Impossible d'enregistrer la licence localement/);
-  assert.match(persistence, /setCheckStatus\('verification_error'\)/);
+  assert.match(persistence, /(setCheckStatus|commitStatus)\('verification_error'/);
 });
 
 test('LIC-03 : quota appareils, liaison JWT et libération SUPER_ADMIN', () => {

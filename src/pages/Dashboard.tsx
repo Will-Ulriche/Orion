@@ -944,20 +944,20 @@ export default function Dashboard() {
               </section>
 
               {/* Carte 2 : Donut Répartition / Recouvrement */}
-              <section className="bg-white rounded-2xl p-5 border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] flex flex-col justify-between">
-                <div className="flex items-start justify-between gap-2 mb-2">
-                  <h3 className="text-[14.5px] font-bold text-slate-900 leading-tight">
+              <section className="bg-white rounded-2xl p-5 border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] flex flex-col justify-between min-w-0 overflow-hidden">
+                <div className="flex items-start justify-between gap-x-3 gap-y-1.5 mb-2 flex-wrap">
+                  <h3 className="text-[14.5px] font-bold text-slate-900 leading-tight min-w-0">
                     {donutMetric.title}
                   </h3>
-                  <div className="text-[10.5px] text-slate-500 space-y-0.5 shrink-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-[#4dc9e0]" />
+                  <div className="text-[10.5px] text-slate-500 space-y-0.5 ml-auto">
+                    <div className="flex items-center gap-1.5 whitespace-nowrap">
+                      <span className="w-2 h-2 rounded-full bg-[#4dc9e0] shrink-0" />
                       <span>
                         {donutMetric.primaryLabel} {donutMetric.primaryPercent}%
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-slate-200" />
+                    <div className="flex items-center gap-1.5 whitespace-nowrap">
+                      <span className="w-2 h-2 rounded-full bg-slate-200 shrink-0" />
                       <span>
                         {donutMetric.secondaryLabel} {donutMetric.secondaryPercent}%
                       </span>
