@@ -22,6 +22,9 @@ dist-ssr
 *.key.pub
 orion.key
 orion.key.pub
+*.key.password
+orion.key.password
+.tauri/
 
 # Fichiers temporaires d'analyse
 .tmp*
