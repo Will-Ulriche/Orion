@@ -313,6 +313,20 @@ const REMOTE_COLUMNS: &[(&str, &[&str])] = &[
             "updated_at",
         ],
     ),
+    (
+        "timetable_slots",
+        &[
+            "id",
+            "school_id",
+            "academic_year_id",
+            "class_id",
+            "day_of_week",
+            "slot_index",
+            "subject_id",
+            "created_at",
+            "updated_at",
+        ],
+    ),
     // Structure pédagogique étendue
     (
         "sections",
@@ -1727,6 +1741,7 @@ pub const VALID_SYNC_ENTITY_TYPES: &[&str] = &[
     "class_subjects",
     "teacher_assignments",
     "grades",
+    "timetable_slots",
     // Structure pédagogique étendue
     "sections",
     "levels",
@@ -7152,6 +7167,16 @@ pub fn save_timetable_slot(
          DO UPDATE SET subject_id=excluded.subject_id, updated_at=excluded.updated_at",
         rusqlite::params![id, school_id, academic_year_id, class_id, day_of_week, slot_index, subject_id, now],
     ).map_err(|e| e.to_string())?;
+
+    // Récupérer l'ID réellement persisté (en cas de conflit sur le créneau, l'ancien ID est conservé)
+    let persisted_id: String = conn
+        .query_row(
+            "SELECT id FROM timetable_slots WHERE academic_year_id=?1 AND class_id=?2 AND day_of_week=?3 AND slot_index=?4",
+            rusqlite::params![academic_year_id, class_id, day_of_week, slot_index],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    enqueue_entity(&conn, "timetable_slots", &school_id, &persisted_id);
 
     Ok(())
 }

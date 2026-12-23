@@ -104,7 +104,7 @@ const SYNC_STATE_ID: &str = "local-device";
 /// Tables parentes dont l'insertion doit précéder celle des enfants,
 /// sinon PostgreSQL rejette l'enfant sur une violation de clé étrangère.
 #[allow(dead_code)]
-pub(crate) const DEPENDENCY_ORDER: [(&str, u8); 26] = [
+pub(crate) const DEPENDENCY_ORDER: [(&str, u8); 27] = [
     ("schools", 0),
     ("sections", 1),
     ("levels", 2),
@@ -123,6 +123,7 @@ pub(crate) const DEPENDENCY_ORDER: [(&str, u8); 26] = [
     ("grading_periods", 9),
     ("class_subjects", 9),
     ("teacher_assignments", 9),
+    ("timetable_slots", 9),
     ("grades", 10),
     // Session 6 — Module bibliothèque
     ("library_categories", 11),
@@ -569,13 +570,14 @@ async fn process_outbox(
 
             let res = match operation.as_str() {
                 "INSERT" | "UPSERT" => {
-                    headers(
-                        client
-                            .post(format!("{}?on_conflict=id", endpoint))
-                            .json(&outgoing_payload),
-                    )
-                    .send()
-                    .await
+                    let post_url = if entity_type == "timetable_slots" {
+                        format!("{}?on_conflict=academic_year_id,class_id,day_of_week,slot_index", endpoint)
+                    } else {
+                        format!("{}?on_conflict=id", endpoint)
+                    };
+                    headers(client.post(post_url).json(&outgoing_payload))
+                        .send()
+                        .await
                 }
                 "UPDATE" => match &record_id {
                     Some(rid) => {
@@ -799,7 +801,7 @@ pub(crate) async fn process_inbox(
     // L'ordre suit les dépendances parent-enfant :
     // schools -> sections -> levels -> series -> academic_years -> classes -> staff -> students -> enrollments -> fee_structures -> payments.
     // `enrollment_history` n'a pas de `updated_at` côté Supabase : son horodatage est `changed_at`.
-    let tables: [(&str, &str); 26] = [
+    let tables: [(&str, &str); 27] = [
         ("schools", "updated_at"),
         ("sections", "updated_at"),
         ("levels", "updated_at"),
@@ -818,6 +820,7 @@ pub(crate) async fn process_inbox(
         ("grading_periods", "updated_at"),
         ("class_subjects", "updated_at"),
         ("teacher_assignments", "updated_at"),
+        ("timetable_slots", "updated_at"),
         ("grades", "updated_at"),
         // Session 6 — Module bibliothèque (l'ordre suit les clés étrangères)
         ("library_categories", "updated_at"),
@@ -1037,6 +1040,7 @@ fn apply_inbox_items(db_path: &PathBuf) -> usize {
                            WHEN 'grading_periods' THEN 9
                            WHEN 'class_subjects' THEN 9
                            WHEN 'teacher_assignments' THEN 9
+                           WHEN 'timetable_slots' THEN 9
                            WHEN 'grades' THEN 10
                            WHEN 'library_categories' THEN 11
                            WHEN 'library_books' THEN 12
@@ -1067,6 +1071,7 @@ fn apply_inbox_items(db_path: &PathBuf) -> usize {
                            WHEN 'grading_periods' THEN 9
                            WHEN 'class_subjects' THEN 9
                            WHEN 'teacher_assignments' THEN 9
+                           WHEN 'timetable_slots' THEN 9
                            WHEN 'grades' THEN 10
                            WHEN 'library_categories' THEN 11
                            WHEN 'library_books' THEN 12
@@ -2378,6 +2383,44 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
                 ],
             ).map_err(|e| e.to_string())?;
         }
+        "timetable_slots" => {
+            let academic_year_id = str_field(payload, "academic_year_id");
+            let class_id = str_field(payload, "class_id");
+            let day_of_week = int_field(payload, "day_of_week").unwrap_or(1);
+            let slot_index = int_field(payload, "slot_index").unwrap_or(0);
+            // Si un créneau identique existe déjà avec un autre ID local, on supprime
+            // l'ancien enregistrement afin de conserver l'ID distant canonique.
+            db.execute(
+                "DELETE FROM timetable_slots
+                 WHERE academic_year_id = ?1 AND class_id = ?2
+                   AND day_of_week = ?3 AND slot_index = ?4
+                   AND id <> ?5",
+                rusqlite::params![academic_year_id, class_id, day_of_week, slot_index, id],
+            )
+            .map_err(|e| e.to_string())?;
+            db.execute(
+                "INSERT INTO timetable_slots (id, school_id, academic_year_id, class_id, day_of_week, slot_index, subject_id, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                   class_id=excluded.class_id,
+                   day_of_week=excluded.day_of_week,
+                   slot_index=excluded.slot_index,
+                   subject_id=excluded.subject_id,
+                   updated_at=excluded.updated_at",
+                rusqlite::params![
+                    id,
+                    str_field(payload, "school_id"),
+                    academic_year_id,
+                    class_id,
+                    day_of_week,
+                    slot_index,
+                    str_field(payload, "subject_id"),
+                    ts_field(payload, "created_at"),
+                    ts_field(payload, "updated_at"),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         other => {
             return Err(format!("Table '{}' non supportée pour l'upsert.", other));
@@ -2558,6 +2601,11 @@ fn soft_delete_entity(
         }
         "academic_years" => {
             db.execute(
+                "DELETE FROM timetable_slots WHERE academic_year_id = ?1",
+                rusqlite::params![entity_id],
+            )
+            .map_err(|e| e.to_string())?;
+            db.execute(
                 "DELETE FROM enrollment_history WHERE academic_year_id = ?1",
                 rusqlite::params![entity_id],
             )
@@ -2574,6 +2622,11 @@ fn soft_delete_entity(
             .map_err(|e| e.to_string())?;
         }
         "classes" => {
+            db.execute(
+                "DELETE FROM timetable_slots WHERE class_id = ?1",
+                rusqlite::params![entity_id],
+            )
+            .map_err(|e| e.to_string())?;
             db.execute(
                 "UPDATE enrollments SET class_id = NULL WHERE class_id = ?1",
                 rusqlite::params![entity_id],
@@ -2685,6 +2738,7 @@ fn load_pending_mutations(
                 WHEN 'library_penalties' THEN 0
                 WHEN 'library_reservations' THEN 0
                 WHEN 'grades' THEN 0
+                WHEN 'timetable_slots' THEN 0
                 WHEN 'teacher_assignments' THEN 0
                 WHEN 'class_subjects' THEN 1
                 WHEN 'grading_periods' THEN 1
@@ -2729,6 +2783,7 @@ fn load_pending_mutations(
                 WHEN 'grading_periods' THEN 9
                 WHEN 'class_subjects' THEN 9
                 WHEN 'teacher_assignments' THEN 9
+                WHEN 'timetable_slots' THEN 9
                 WHEN 'grades' THEN 10
                 WHEN 'library_categories' THEN 11
                 WHEN 'library_books' THEN 12
@@ -3159,6 +3214,7 @@ fn entity_parents(entity_type: &str) -> &'static [&'static str] {
         "grading_periods" => &["schools", "academic_years", "classes"],
         "class_subjects" => &["schools", "academic_years", "classes", "subjects", "staff"],
         "teacher_assignments" => &["schools", "academic_years", "staff", "class_subjects"],
+        "timetable_slots" => &["schools", "academic_years", "classes", "subjects"],
         "grades" => &[
             "schools",
             "academic_years",
@@ -4252,6 +4308,77 @@ mod tests {
         assert_eq!(count_a, 1);
         assert_eq!(count_b, 1);
         assert_eq!(other_class_id, None);
+    }
+
+    #[test]
+    fn test_upsert_timetable_slots_local() {
+        let (_guard, db_path) = setup_test_db();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO classes (id, school_id, academic_year_id, name) VALUES ('cls-1', 'school-sync-1', 'ay-1', '6A')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO subjects (id, school_id, name, code, created_at, updated_at) VALUES ('sub-1', 'school-sync-1', 'Maths', 'MAT', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'), ('sub-2', 'school-sync-1', 'Français', 'FR', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let payload = json!({
+            "id": "tt-1",
+            "school_id": "school-sync-1",
+            "academic_year_id": "ay-1",
+            "class_id": "cls-1",
+            "day_of_week": 1,
+            "slot_index": 0,
+            "subject_id": "sub-1",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        });
+        upsert_entity(&conn, "timetable_slots", &payload).unwrap();
+
+        let (day, slot, subject): (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT day_of_week, slot_index, subject_id FROM timetable_slots WHERE id = 'tt-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(day, 1);
+        assert_eq!(slot, 0);
+        assert_eq!(subject.as_deref(), Some("sub-1"));
+
+        // Conflit sur (academic_year_id, class_id, day_of_week, slot_index) avec nouvel ID distant
+        let remote_override = json!({
+            "id": "tt-remote-2",
+            "school_id": "school-sync-1",
+            "academic_year_id": "ay-1",
+            "class_id": "cls-1",
+            "day_of_week": 1,
+            "slot_index": 0,
+            "subject_id": "sub-2",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z"
+        });
+        upsert_entity(&conn, "timetable_slots", &remote_override).unwrap();
+
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM timetable_slots WHERE class_id = 'cls-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (persisted_id, updated_subject): (String, Option<String>) = conn
+            .query_row(
+                "SELECT id, subject_id FROM timetable_slots WHERE class_id = 'cls-1' AND day_of_week = 1 AND slot_index = 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(persisted_id, "tt-remote-2");
+        assert_eq!(updated_subject.as_deref(), Some("sub-2"));
     }
 
     #[test]

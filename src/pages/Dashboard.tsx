@@ -354,7 +354,7 @@ export default function Dashboard() {
     void loadDashboardData();
   }, [loadDashboardData]);
 
-  useEffect(() => {
+  const loadTimetable = useCallback(() => {
     if (!schoolId || !yearId || !selectedClassId || !canTimetable) {
       setTimetableSlots([]);
       return;
@@ -369,9 +369,14 @@ export default function Dashboard() {
   }, [schoolId, yearId, selectedClassId, canTimetable]);
 
   useEffect(() => {
+    loadTimetable();
+  }, [loadTimetable]);
+
+  useEffect(() => {
     const onRefresh = () => {
       refreshSync();
       void loadDashboardData();
+      loadTimetable();
     };
     window.addEventListener('orion:sync-completed', onRefresh);
     window.addEventListener('orion:license-validated', onRefresh);
@@ -381,7 +386,7 @@ export default function Dashboard() {
       window.removeEventListener('orion:license-validated', onRefresh);
       window.removeEventListener('orion:school-changed', onRefresh);
     };
-  }, [loadDashboardData, refreshSync]);
+  }, [loadDashboardData, loadTimetable, refreshSync]);
 
   const show = (v: number | undefined) => (v === undefined ? '—' : v);
 
@@ -400,11 +405,13 @@ export default function Dashboard() {
   const currentMonthYear = useMemo(() => formatMonthYearFr(new Date()), []);
   const schoolWeek = useMemo(() => getCurrentSchoolWeek(new Date()), []);
 
+  // timetable_slots stocke day_of_week en 1..6 (1 = Lundi .. 6 = Samedi),
+  // alors que schoolWeek / selectedCalDay utilisent 0..6 (0 = Lundi .. 6 = Dimanche).
   const slotsByKey = useMemo(() => {
     const map = new Map<string, TimetableSlot>();
     for (const s of timetableSlots) {
-      if (s.subject_id || s.subject_name) {
-        map.set(`${s.day_of_week}_${s.slot_index}`, s);
+      if ((s.subject_id || s.subject_name) && s.day_of_week >= 1 && s.day_of_week <= 6) {
+        map.set(`${s.day_of_week - 1}_${s.slot_index}`, s);
       }
     }
     return map;
@@ -413,7 +420,9 @@ export default function Dashboard() {
   const daysWithCourses = useMemo(() => {
     const set = new Set<number>();
     for (const s of timetableSlots) {
-      if (s.subject_id || s.subject_name) set.add(s.day_of_week);
+      if ((s.subject_id || s.subject_name) && s.day_of_week >= 1 && s.day_of_week <= 6) {
+        set.add(s.day_of_week - 1);
+      }
     }
     return set;
   }, [timetableSlots]);

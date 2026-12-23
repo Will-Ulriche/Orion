@@ -220,6 +220,7 @@ export default function TimetableModal({
   const [grids, setGrids] = useState<Record<string, GridIdState>>({});
   const [loadingGrid, setLoadingGrid] = useState(false);
   const [savingCell, setSavingCell] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [openPicker, setOpenPicker] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [assets, setAssets] = useState<TimetableAssets | null>(null);
@@ -407,6 +408,7 @@ export default function TimetableModal({
       if (!selectedClass) return;
       const key = cellKey(day, slot);
       setSavingCell(key);
+      setSaveError(null);
       setOpenPicker(null);
       try {
         await invoke("save_timetable_slot", {
@@ -424,6 +426,7 @@ export default function TimetableModal({
         pdfCacheRef.current.delete(selectedClass);
       } catch (e) {
         console.error(e);
+        setSaveError(typeof e === "string" ? e : "Échec de l'enregistrement du créneau.");
       } finally {
         setSavingCell(null);
       }
@@ -649,6 +652,19 @@ export default function TimetableModal({
               </div>
 
             </div>
+
+            {saveError && (
+              <div className="flex items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-[12px] font-medium text-red-700">
+                <span>Impossible d&apos;enregistrer le créneau : {saveError}</span>
+                <button
+                  onClick={() => setSaveError(null)}
+                  className="text-red-500 hover:text-red-800"
+                  aria-label="Fermer l'erreur"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            )}
 
             <div className="min-h-0 flex-1 overflow-auto bg-slate-200 p-4">
               {!assets ? (
