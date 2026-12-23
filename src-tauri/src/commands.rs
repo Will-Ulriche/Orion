@@ -256,6 +256,7 @@ const REMOTE_COLUMNS: &[(&str, &[&str])] = &[
             "id",
             "school_id",
             "academic_year_id",
+            "class_id",
             "name",
             "period_order",
             "start_date",
@@ -5088,6 +5089,8 @@ pub fn delete_grading_period(
         rusqlite::params![id, school_id],
     )
     .map_err(|e| e.to_string())?;
+    let payload = serde_json::json!({ "id": id });
+    let _ = record_mutation(&conn, &school_id, "grading_periods", &id, "DELETE", &payload);
     Ok(())
 }
 // Activation de toutes les périodes existantes (fix de migration is_active=0)

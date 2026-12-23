@@ -2296,11 +2296,12 @@ fn upsert_entity(db: &Connection, entity_type: &str, payload: &Value) -> Result<
         }
         "grading_periods" => {
             db.execute(
-                "INSERT INTO grading_periods (id, school_id, academic_year_id, name, period_order, start_date, end_date, is_active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id) DO UPDATE SET name=excluded.name, period_order=excluded.period_order, start_date=excluded.start_date, end_date=excluded.end_date, is_active=excluded.is_active, updated_at=excluded.updated_at",
+                "INSERT INTO grading_periods (id, school_id, academic_year_id, class_id, name, period_order, start_date, end_date, is_active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO UPDATE SET class_id=excluded.class_id, name=excluded.name, period_order=excluded.period_order, start_date=excluded.start_date, end_date=excluded.end_date, is_active=excluded.is_active, updated_at=excluded.updated_at",
                 rusqlite::params![
                     id,
                     str_field(payload, "school_id"),
                     str_field(payload, "academic_year_id"),
+                    str_field(payload, "class_id"),
                     str_field(payload, "name").unwrap_or_default(),
                     int_field(payload, "period_order").unwrap_or(1),
                     str_field(payload, "start_date"),
@@ -3155,7 +3156,7 @@ fn entity_parents(entity_type: &str) -> &'static [&'static str] {
         "payments" => &["schools", "academic_years", "enrollments", "students", "fee_structures"],
         "subjects" => &["schools"],
         "grade_types" => &["schools"],
-        "grading_periods" => &["schools", "academic_years"],
+        "grading_periods" => &["schools", "academic_years", "classes"],
         "class_subjects" => &["schools", "academic_years", "classes", "subjects", "staff"],
         "teacher_assignments" => &["schools", "academic_years", "staff", "class_subjects"],
         "grades" => &[
@@ -4202,33 +4203,45 @@ mod tests {
     fn test_upsert_grading_periods_local() {
         let (_guard, db_path) = setup_test_db();
         let conn = Connection::open(&db_path).unwrap();
-        let payload = json!({"id":"gp-test-1","school_id":"school-sync-1","academic_year_id":"ay-1","name":"Trimestre 1","period_order":1,"is_active":true,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"});
+        let payload = json!({"id":"gp-test-1","school_id":"school-sync-1","academic_year_id":"ay-1","class_id":"cls-1","name":"Trimestre 1","period_order":1,"is_active":true,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"});
         upsert_entity(&conn, "grading_periods", &payload).unwrap();
-        let period_order: i64 = conn
+        let (period_order, is_active, class_id): (i64, i64, Option<String>) = conn
             .query_row(
-                "SELECT period_order FROM grading_periods WHERE id = 'gp-test-1'",
+                "SELECT period_order, is_active, class_id FROM grading_periods WHERE id = 'gp-test-1'",
                 [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let is_active: i64 = conn
-            .query_row(
-                "SELECT is_active FROM grading_periods WHERE id = 'gp-test-1'",
-                [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
         assert_eq!(period_order, 1);
         assert_eq!(is_active, 1);
-        let other = json!({"id":"gp-test-2","school_id":"school-sync-1000","academic_year_id":"ay-1000","name":"Trimestre 1","period_order":1,"is_active":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"});
-        upsert_entity(&conn, "grading_periods", &other).unwrap();
-        let count_a: i64 = conn
+        assert_eq!(class_id.as_deref(), Some("cls-1"));
+        // Mise à jour de class_id via ON CONFLICT DO UPDATE
+        let updated = json!({"id":"gp-test-1","school_id":"school-sync-1","academic_year_id":"ay-1","class_id":"cls-2","name":"Trimestre 1","period_order":1,"is_active":true,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"});
+        upsert_entity(&conn, "grading_periods", &updated).unwrap();
+        let updated_class_id: Option<String> = conn
             .query_row(
-                "SELECT COUNT(*) FROM grading_periods WHERE school_id = 'school-sync-1'",
+                "SELECT class_id FROM grading_periods WHERE id = 'gp-test-1'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
+        assert_eq!(updated_class_id.as_deref(), Some("cls-2"));
+        let other = json!({"id":"gp-test-2","school_id":"school-sync-1000","academic_year_id":"ay-1000","name":"Trimestre 1","period_order":1,"is_active":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"});
+        upsert_entity(&conn, "grading_periods", &other).unwrap();
+        let (count_a, other_class_id): (i64, Option<String>) = (
+            conn.query_row(
+                "SELECT COUNT(*) FROM grading_periods WHERE school_id = 'school-sync-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            conn.query_row(
+                "SELECT class_id FROM grading_periods WHERE id = 'gp-test-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        );
         let count_b: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM grading_periods WHERE school_id = 'school-sync-1000'",
@@ -4238,6 +4251,7 @@ mod tests {
             .unwrap();
         assert_eq!(count_a, 1);
         assert_eq!(count_b, 1);
+        assert_eq!(other_class_id, None);
     }
 
     #[test]
