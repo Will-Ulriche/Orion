@@ -49,6 +49,6 @@ jobs:
 
             L'application détecte automatiquement cette version depuis
             l'espace Direction/Super Admin (Paramètres → Mises à jour).
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
