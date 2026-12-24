@@ -2273,6 +2273,8 @@ pub fn update_academic_year(
         rusqlite::params![name, start_date, end_date, id, school_id],
     ).map_err(|e| e.to_string())?;
 
+    enqueue_entity(&conn, "academic_years", &school_id, &id);
+
     Ok(())
 }
 
@@ -2305,9 +2307,11 @@ pub fn open_academic_year(
     }
 
     conn.execute(
-        "UPDATE academic_years SET status = 'ACTIVE', is_current = 1 WHERE id = ?1 AND school_id = ?2",
+        "UPDATE academic_years SET status = 'ACTIVE', is_current = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?1 AND school_id = ?2",
         rusqlite::params![id, school_id],
     ).map_err(|e| e.to_string())?;
+
+    enqueue_entity(&conn, "academic_years", &school_id, &id);
 
     Ok(())
 }
@@ -2340,9 +2344,11 @@ pub fn close_academic_year(
     }
 
     conn.execute(
-        "UPDATE academic_years SET status = 'CLOSED', is_current = 0, closed_at = CURRENT_TIMESTAMP WHERE id = ?1 AND school_id = ?2",
+        "UPDATE academic_years SET status = 'CLOSED', is_current = 0, closed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?1 AND school_id = ?2",
         rusqlite::params![id, school_id],
     ).map_err(|e| e.to_string())?;
+
+    enqueue_entity(&conn, "academic_years", &school_id, &id);
 
     Ok(())
 }
@@ -2377,10 +2383,12 @@ pub fn archive_academic_year(
     }
 
     conn.execute(
-        "UPDATE academic_years SET status = 'ARCHIVED' WHERE id = ?1 AND school_id = ?2",
+        "UPDATE academic_years SET status = 'ARCHIVED', updated_at = CURRENT_TIMESTAMP WHERE id = ?1 AND school_id = ?2",
         rusqlite::params![id, school_id],
     )
     .map_err(|e| e.to_string())?;
+
+    enqueue_entity(&conn, "academic_years", &school_id, &id);
 
     Ok(())
 }
