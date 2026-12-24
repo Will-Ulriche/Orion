@@ -1,6 +1,5 @@
 import { jsPDF } from 'jspdf';
-import logoAsset from '../assets/orion_logo.png';
-import watermarkAsset from '../assets/orion_watermark_blue.png';
+import { addLogoImageSafe, addWatermarkImageSafe } from './schoolLogo';
 import { generateTimetableQr } from './timetableQr';
 import {
   BORDER, BORDER_SHIFT, BREAK, BREAK_FILL, COL_EDGES, DAYS, GFT, HOURS,
@@ -30,8 +29,10 @@ type Family = 'serif' | 'sans';
 type Style = 'normal' | 'bold' | 'italic';
 
 export interface TimetableAssets {
-  logo: string;
-  watermark: string;
+  /** Logo de l'établissement chargé depuis les paramètres (jamais le logo Orion). */
+  logo?: string;
+  /** Filigrane (logo de l'établissement, jamais le filigrane Orion). */
+  watermark?: string;
   /** QR optionnel — non utilisé pour le chargement statique (remplacé par génération dynamique). */
   qr?: string;
 }
@@ -49,41 +50,12 @@ export interface TimetablePdfOptions {
   assets: TimetableAssets;
 }
 
-// ── Asset loading (shared cache) ──────────────────────────────────────────────
-
-const toDataUrl = (url: string): Promise<string> =>
-  fetch(url)
-    .then(res => {
-      if (!res.ok) throw new Error(`Image introuvable (${res.status}) : ${url}`);
-      return res.blob();
-    })
-    .then(
-      blob =>
-        new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(reader.error ?? new Error('Lecture de l’image impossible'));
-          reader.readAsDataURL(blob);
-        }),
-    );
-
-let assetsPromise: Promise<TimetableAssets> | null = null;
-
 /**
- * Charge les trois images du modèle en data-URI (jsPDF ne gère pas d'URL de
- * module). Résultat mis en cache : l'aperçu et le PDF partagent exactement les
- * mêmes images.
+ * Retourne la structure d'assets par défaut (sans image Orion).
+ * Le logo et le filigrane de l'établissement sont injectés depuis les paramètres.
  */
 export function loadTimetableAssets(): Promise<TimetableAssets> {
-  if (!assetsPromise) {
-    assetsPromise = Promise.all([toDataUrl(logoAsset), toDataUrl(watermarkAsset)])
-      .then(([logo, watermark]) => ({ logo, watermark }))
-      .catch(err => {
-        assetsPromise = null; // nouvel essai à la prochaine ouverture
-        throw err;
-      });
-  }
-  return assetsPromise;
+  return Promise.resolve({ logo: '', watermark: '' });
 }
 
 // ── Helpers de tracé (mêmes conventions que la liste nominative) ──────────────
@@ -134,20 +106,8 @@ function drawPage(doc: jsPDF, opts: TimetablePdfOptions, qrDataUrl: string): voi
   const { className, teacherName, boyCount, girlCount, grid, assets } = opts;
   const totalCount = (boyCount ?? 0) + (girlCount ?? 0);
 
-  // ── Images de marque ──
-  try {
-    const props = doc.getImageProperties(assets.logo);
-    const maxW = IMAGES.logo.w;
-    const maxH = IMAGES.logo.h;
-    const ratio = Math.min(maxW / props.width, maxH / props.height);
-    const finalW = props.width * ratio;
-    const finalH = props.height * ratio;
-    const offsetX = IMAGES.logo.x + (maxW - finalW) / 2;
-    const offsetY = IMAGES.logo.y + (maxH - finalH) / 2;
-    doc.addImage(assets.logo, props.fileType || 'PNG', offsetX, offsetY, finalW, finalH, undefined, 'FAST');
-  } catch (e) {
-    doc.addImage(assets.logo, 'PNG', IMAGES.logo.x, IMAGES.logo.y, IMAGES.logo.w, IMAGES.logo.h, undefined, 'FAST');
-  }
+  // ── Logo de l'établissement (depuis Paramètres ; aucun repli Orion) ──
+  addLogoImageSafe(doc, assets.logo, IMAGES.logo.x, IMAGES.logo.y, IMAGES.logo.w, IMAGES.logo.h);
 
   // ── QR dynamique généré pour cet emploi du temps ──
   if (qrDataUrl) {
@@ -283,11 +243,11 @@ function drawPage(doc: jsPDF, opts: TimetablePdfOptions, qrDataUrl: string): voi
     }
   }
 
-  // ── Filigrane : posé après la trame, comme dans le document d'origine ──
-  doc.addImage(
-    assets.watermark, 'PNG',
+  // ── Filigrane : logo de l'établissement en transparence (aucun filigrane Orion) ──
+  addWatermarkImageSafe(
+    doc, assets.watermark || assets.logo,
     IMAGES.watermark.x, IMAGES.watermark.y, IMAGES.watermark.w, IMAGES.watermark.h,
-    undefined, 'FAST',
+    0.12,
   );
 }
 

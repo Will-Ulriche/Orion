@@ -1,10 +1,9 @@
 import { jsPDF } from 'jspdf';
-// `?inline` : les trois images sont embarquées comme data-URI au build.
+// `?inline` : les images du modèle sont embarquées comme data-URI au build.
 // Le fetch runtime des assets échoue dans la WebView Tauri (« Failed to
 // fetch ») — l'inlining rend le chargement infaillible et hors-ligne.
-import logoAsset from '../assets/orion_logo.png?inline';
 import qrAsset from '../assets/orion_qr.png?inline';
-import watermarkAsset from '../assets/orion_watermark.png?inline';
+import { addLogoImageSafe, addWatermarkImageSafe } from './schoolLogo';
 import {
   BORDER, BORDER_SHIFT, BODY_SIZE, COL_EDGES, GFT, HEAD_BASELINE, HEAD_COLUMNS,
   HEAD_SIZE, IMAGES, PAGE, PAD_X, ROWS_PER_PAGE, ROW_BASELINES, ROW_EDGES,
@@ -32,8 +31,10 @@ type Family = 'serif' | 'sans';
 type Style = '' | 'normal' | 'bold' | 'italic';
 
 export interface NominalListAssets {
+  /** Logo de l'établissement chargé depuis les paramètres (jamais le logo Orion). */
   logo: string;
   qr: string;
+  /** Filigrane (logo de l'établissement, jamais le filigrane Orion). */
   watermark: string;
 }
 
@@ -61,21 +62,14 @@ const toDataUrl = (url: string): Promise<string> =>
 
 let assetsPromise: Promise<NominalListAssets> | null = null;
 
-/** Data-URI du logo Orion (repli si le logo de l'école est illisible par jsPDF). */
-let defaultLogoDataUrl = '';
-
 /**
- * Charge les trois images du modèle en data-URI (jsPDF ne gère pas d'URL de
- * module). Résultat mis en cache : l'aperçu et le téléchargement partagent
- * exactement les mêmes images.
+ * Charge le QR du modèle en data-URI. Le logo et le filigrane de
+ * l'établissement sont injectés depuis les paramètres par l'appelant.
  */
 export function loadNominalListAssets(): Promise<NominalListAssets> {
   if (!assetsPromise) {
-    assetsPromise = Promise.all([toDataUrl(logoAsset), toDataUrl(qrAsset), toDataUrl(watermarkAsset)])
-      .then(([logo, qr, watermark]) => {
-        defaultLogoDataUrl = logo;
-        return { logo, qr, watermark };
-      })
+    assetsPromise = toDataUrl(qrAsset)
+      .then((qr) => ({ logo: '', qr, watermark: '' }))
       .catch(err => {
         assetsPromise = null; // nouvel essai à la prochaine ouverture
         throw err;
@@ -233,21 +227,7 @@ function drawHeadCell(doc: jsPDF, col: HeadColumn, from: number, to: number): vo
 function addImageSafe(
   doc: jsPDF, dataUrl: string, x: number, y: number, w: number, h: number,
 ): boolean {
-  if (!dataUrl) return false;
-  try {
-    const props = doc.getImageProperties(dataUrl);
-    const ratio = Math.min(w / props.width, h / props.height);
-    const finalW = props.width * ratio;
-    const finalH = props.height * ratio;
-    doc.addImage(
-      dataUrl, props.fileType || 'PNG',
-      x + (w - finalW) / 2, y + (h - finalH) / 2, finalW, finalH,
-      undefined, 'FAST',
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return addLogoImageSafe(doc, dataUrl, x, y, w, h);
 }
 
 /** Dessine une page complète : images, titres, encadrés, trame, élèves, filigrane. */
@@ -255,12 +235,8 @@ function drawPage(doc: jsPDF, page: NominalListPage, assets: NominalListAssets, 
   const { data, offset } = page;
 
   // ── Images ──
-  // Replis successifs : logo de l'école → logo Orion → aucune image.
-  if (!addImageSafe(doc, assets.logo, IMAGES.logo.x, IMAGES.logo.y, IMAGES.logo.w, IMAGES.logo.h)) {
-    if (defaultLogoDataUrl && defaultLogoDataUrl !== assets.logo) {
-      addImageSafe(doc, defaultLogoDataUrl, IMAGES.logo.x, IMAGES.logo.y, IMAGES.logo.w, IMAGES.logo.h);
-    }
-  }
+  // Logo de l'établissement uniquement (aucun repli vers le logo Orion).
+  addImageSafe(doc, assets.logo, IMAGES.logo.x, IMAGES.logo.y, IMAGES.logo.w, IMAGES.logo.h);
   addImageSafe(doc, assets.qr, IMAGES.qr.x, IMAGES.qr.y, IMAGES.qr.w, IMAGES.qr.h);
 
   // ── Titres ──
@@ -380,10 +356,11 @@ function drawPage(doc: jsPDF, page: NominalListPage, assets: NominalListAssets, 
     }
   }
 
-  // ── Filigrane : posé après la trame, comme dans le document d'origine ──
-  addImageSafe(
-    doc, assets.watermark,
+  // ── Filigrane : logo de l'établissement en transparence (aucun filigrane Orion) ──
+  addWatermarkImageSafe(
+    doc, assets.watermark || assets.logo,
     IMAGES.watermark.x, IMAGES.watermark.y, IMAGES.watermark.w, IMAGES.watermark.h,
+    0.10,
   );
 }
 

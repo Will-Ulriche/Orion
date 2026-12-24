@@ -8,11 +8,22 @@ import {
   buildTimetablePdf, loadTimetableAssets, timetableFileName,
   type TimetableAssets, type TimetableGridData,
 } from "../lib/timetablePdf";
+import { prepareLogoForPdf } from "../lib/schoolLogo";
 
 // ─── Module-level cache (persists across modal open/close) ────────────────────
-// Assets (fonts, logo) are expensive to load — cache them once per session.
 let _assetsCache: TimetableAssets | null = null;
 let _assetsCacheSchoolId: string | null = null;
+
+function clearTimetableAssetsCache() {
+  _assetsCache = null;
+  _assetsCacheSchoolId = null;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("orion:school-settings-updated", clearTimetableAssetsCache);
+  window.addEventListener("orion:school-changed", clearTimetableAssetsCache);
+  window.addEventListener("orion:sync-completed", clearTimetableAssetsCache);
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -235,29 +246,51 @@ export default function TimetableModal({
   const [customTeachers, setCustomTeachers] = useState<Record<string, string>>({});
 
 
-  // Load assets + nom frais de l'école depuis la DB
-  // Les assets (polices, logo) sont mis en cache au niveau module pour éviter
-  // de les recharger à chaque ouverture du modal.
+  // Load assets + nom/logo frais de l'école depuis la DB
   useEffect(() => {
-    // Si le cache correspond à cette école, l'utiliser directement
-    if (_assetsCache && _assetsCacheSchoolId === schoolId) {
-      setAssets(_assetsCache);
-      return;
-    }
-    Promise.all([
-      loadTimetableAssets(),
-      invoke<any>("get_school_settings", { schoolId }).catch(() => null)
-    ]).then(([baseAssets, school]) => {
-      const merged = school?.logo_url
-        ? { ...baseAssets, logo: school.logo_url }
-        : baseAssets;
-      _assetsCache = merged;
-      _assetsCacheSchoolId = schoolId;
-      setAssets(merged);
-      // Toujours utiliser le nom frais depuis la DB (le prop peut contenir l'ancien nom en cache)
-      if (school?.name) setFreshSchoolName(school.name);
-    }).catch(console.error);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    let cancelled = false;
+
+    const loadSchoolAssets = async (forceReload = false) => {
+      if (!forceReload && _assetsCache && _assetsCacheSchoolId === schoolId) {
+        setAssets(_assetsCache);
+        return;
+      }
+      try {
+        const [baseAssets, school] = await Promise.all([
+          loadTimetableAssets(),
+          invoke<any>("get_school_settings", { schoolId }).catch(() => null),
+        ]);
+        const logo = await prepareLogoForPdf(school?.logo_url);
+        if (cancelled) return;
+        const merged: TimetableAssets = { ...baseAssets, logo, watermark: logo };
+        _assetsCache = merged;
+        _assetsCacheSchoolId = schoolId;
+        setAssets(merged);
+        if (school?.name) setFreshSchoolName(school.name);
+        if (forceReload) {
+          pdfCacheRef.current.forEach(({ url }) => URL.revokeObjectURL(url));
+          pdfCacheRef.current.clear();
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    };
+
+    void loadSchoolAssets(false);
+
+    const handleSettingsUpdated = () => {
+      clearTimetableAssetsCache();
+      void loadSchoolAssets(true);
+    };
+    window.addEventListener("orion:school-settings-updated", handleSettingsUpdated);
+    window.addEventListener("orion:school-changed", handleSettingsUpdated);
+    window.addEventListener("orion:sync-completed", handleSettingsUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("orion:school-settings-updated", handleSettingsUpdated);
+      window.removeEventListener("orion:school-changed", handleSettingsUpdated);
+      window.removeEventListener("orion:sync-completed", handleSettingsUpdated);
+    };
   }, [schoolId]);
 
   // Load subjects once

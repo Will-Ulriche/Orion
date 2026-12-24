@@ -79,15 +79,28 @@ export default function PresenceListModal({
   useEffect(() => {
     // Modèle PDF déjà en cache → le 1er aperçu ne re-fetch/re-parse pas.
     preloadPresenceTemplate();
-    // Toujours recharger les paramètres depuis la DB pour avoir le nom à jour,
-    // même si propSchoolName était déjà fourni (il peut contenir l'ancien nom).
-    invoke<any>('get_school_settings', { schoolId: getCurrentSchoolId() }).then(s => {
-      if (s && s.logo_url) setLogoUrl(s.logo_url);
-      if (s && s.name) setSchoolName(s.name);
-    }).catch(() => {
-      // Repli sur la prop si la DB est inaccessible
-      if (propSchoolName) setSchoolName(propSchoolName);
-    });
+    // Toujours recharger les paramètres depuis la DB pour avoir le nom/logo à jour,
+    // même si propSchoolName était déjà fourni.
+    const loadSettings = () => {
+      invoke<any>('get_school_settings', { schoolId: getCurrentSchoolId() }).then(s => {
+        if (s) {
+          setLogoUrl(s.logo_url || undefined);
+          if (s.name) setSchoolName(s.name);
+        }
+      }).catch(() => {
+        // Repli sur la prop si la DB est inaccessible
+        if (propSchoolName) setSchoolName(propSchoolName);
+      });
+    };
+    loadSettings();
+    window.addEventListener('orion:school-settings-updated', loadSettings);
+    window.addEventListener('orion:school-changed', loadSettings);
+    window.addEventListener('orion:sync-completed', loadSettings);
+    return () => {
+      window.removeEventListener('orion:school-settings-updated', loadSettings);
+      window.removeEventListener('orion:school-changed', loadSettings);
+      window.removeEventListener('orion:sync-completed', loadSettings);
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

@@ -1,8 +1,8 @@
 import { jsPDF } from 'jspdf';
 // `?inline` : images embarquées en data-URI au build (WebView Tauri sans fetch).
 import stateAsset from '../assets/bulletin_state.png?inline';
-import csjAsset from '../assets/bulletin_csj.png?inline';
 import type { ReceiptSchoolInfo } from './receiptPdf';
+import { addLogoImageSafe } from './schoolLogo';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PDF « BULLETIN DU … TRIMESTRE » — A4 portrait natif.
@@ -234,21 +234,7 @@ const computeTotals = (subjects: BulletinSubjectRow[]) => {
 
 /** Pose une image en gardant son ratio dans le cadre ; jamais d'erreur fatale. */
 const addImageSafe = (doc: jsPDF, dataUrl: string, x: number, y: number, w: number, h: number): boolean => {
-  if (!dataUrl) return false;
-  try {
-    const props = doc.getImageProperties(dataUrl);
-    const ratio = Math.min(w / props.width, h / props.height);
-    const finalW = props.width * ratio;
-    const finalH = props.height * ratio;
-    doc.addImage(
-      dataUrl, props.fileType || 'PNG',
-      x + (w - finalW) / 2, y + (h - finalH) / 2, finalW, finalH,
-      undefined, 'FAST',
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return addLogoImageSafe(doc, dataUrl, x, y, w, h);
 };
 
 /** « 10 » + « e » en exposant (comme le gabarit). */
@@ -269,7 +255,10 @@ const drawOrdinal = (doc: jsPDF, value: string, cx: number, baseline: number): v
 
 const drawHeader = (doc: jsPDF, bulletin: BulletinData, school: ReceiptSchoolInfo): void => {
   addImageSafe(doc, stateAsset, HEAD_STATE.x, HEAD_STATE.y, HEAD_STATE.w, HEAD_STATE.h);
-  addImageSafe(doc, csjAsset, HEAD_CSJ.x, HEAD_CSJ.y, HEAD_CSJ.w, HEAD_CSJ.h);
+  // Logo de l'établissement chargé dans Paramètres (remplace l'ancien logo codé en dur).
+  if (school.logo_url) {
+    addImageSafe(doc, school.logo_url, HEAD_CSJ.x, HEAD_CSJ.y, HEAD_CSJ.w, HEAD_CSJ.h);
+  }
 
   // RÉPUBLIQUE TOGOLAISE (bordeaux, gras).
   doc.setFont('times', 'bold');

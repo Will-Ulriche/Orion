@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import QRCode from 'qrcode';
+import { addLogoImageSafe } from './schoolLogo';
 
 export interface CarteScolaireData {
   nom: string;
@@ -62,16 +63,7 @@ export async function drawCarteScolairePage(doc: jsPDF, data: CarteScolaireData)
   const logoW = 18;
   const logoH = 15;
 
-  let logoDrawn = false;
-  if (data.school_logo && data.school_logo.startsWith('data:image/')) {
-    try {
-      const isPng = data.school_logo.startsWith('data:image/png');
-      doc.addImage(data.school_logo, isPng ? 'PNG' : 'JPEG', logoX, logoY, logoW, logoH, undefined, 'FAST');
-      logoDrawn = true;
-    } catch {
-      logoDrawn = false;
-    }
-  }
+  const logoDrawn = addLogoImageSafe(doc, data.school_logo, logoX, logoY, logoW, logoH);
   if (!logoDrawn) {
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(8);
@@ -287,16 +279,7 @@ export async function drawCarteScolairePage(doc: jsPDF, data: CarteScolaireData)
   const logoVX = cardX + (cardW - 18) / 2;
   const logoVY = versoY + 8;
 
-  let logoVDrawn = false;
-  if (data.school_logo && data.school_logo.startsWith('data:image/')) {
-    try {
-      const isPng = data.school_logo.startsWith('data:image/png');
-      doc.addImage(data.school_logo, isPng ? 'PNG' : 'JPEG', logoVX, logoVY, 18, 15, undefined, 'FAST');
-      logoVDrawn = true;
-    } catch {
-      logoVDrawn = false;
-    }
-  }
+  const logoVDrawn = addLogoImageSafe(doc, data.school_logo, logoVX, logoVY, 18, 15);
   if (!logoVDrawn) {
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(8);

@@ -1,10 +1,10 @@
 import { jsPDF } from 'jspdf';
 // `?inline` : images embarquées en data-URI au build (WebView Tauri sans fetch,
-// cf. nominalListPdf) — logo Orion, QR et signature du modèle de fiche.
-import logoAsset from '../assets/orion_logo.png?inline';
+// cf. nominalListPdf) — QR et signature du modèle de fiche.
 import qrAsset from '../assets/orion_qr.png?inline';
 import signatureAsset from '../assets/orion_signature.png?inline';
 import type { ReceiptSchoolInfo } from './receiptPdf';
+import { addLogoImageSafe } from './schoolLogo';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PDF « FICHE D'IDENTITE DE L'ELEVE » — A4 portrait.
@@ -198,21 +198,7 @@ const truncate = (doc: jsPDF, text: string, maxW: number): string => {
  * jsPDF ne sait pas décoder (WebP…) ne bloque jamais la génération.
  */
 const addImageSafe = (doc: jsPDF, dataUrl: string, x: number, y: number, w: number, h: number): boolean => {
-  if (!dataUrl) return false;
-  try {
-    const props = doc.getImageProperties(dataUrl);
-    const ratio = Math.min(w / props.width, h / props.height);
-    const finalW = props.width * ratio;
-    const finalH = props.height * ratio;
-    doc.addImage(
-      dataUrl, props.fileType || 'PNG',
-      x + (w - finalW) / 2, y + (h - finalH) / 2, finalW, finalH,
-      undefined, 'FAST',
-    );
-    return true;
-  } catch {
-    return false;
-  }
+  return addLogoImageSafe(doc, dataUrl, x, y, w, h);
 };
 
 
@@ -253,8 +239,8 @@ const drawHeader = (doc: jsPDF, student: StudentIdentityData, school: ReceiptSch
     doc.text(contact, X(MINISTRY_CX), Y(103.3), { align: 'center' });
   }
 
-  // Logo de l'école au centre (repli Orion) — repris du gabarit.
-  addImageSafe(doc, school.logo_url || logoAsset, X(282), Y(32.3), X(70.8), Y(72.7));
+  // Logo de l'établissement au centre (depuis Paramètres ; aucun repli Orion).
+  addImageSafe(doc, school.logo_url ?? '', X(282), Y(32.3), X(70.8), Y(72.7));
 
   // Cadre PHOTO à droite (photo de l'élève ou libellé).
   doc.setLineWidth(1.4);

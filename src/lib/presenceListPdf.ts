@@ -214,12 +214,12 @@ export const buildPresenceListPdf = async (
       const [page] = await out.copyPages(srcDoc, [0]);
       const pdfPage = out.addPage(page);
 
+      // Cache toujours l'ancien logo Orion gravé dans le modèle PDF (coordonnées pdf-lib: bas-gauche).
+      // Le bas (497) reste AU-DESSUS des encadrés des jours, dont le filet
+      // haut est à 493,3 pt (595,32 − 102,0) : sinon il mange le cadre.
+      pdfPage.drawRectangle({ x: 35, y: 497, width: 300, height: 83, color: rgb(1, 1, 1) });
+
       if (embeddedLogo) {
-        // Cache l'ancien logo Orion (coordonnées pdf-lib: bas-gauche).
-        // Le bas (497) reste AU-DESSUS des encadrés des jours, dont le filet
-        // haut est à 493,3 pt (595,32 − 102,0) : sinon il mange le cadre.
-        pdfPage.drawRectangle({ x: 35, y: 497, width: 300, height: 83, color: rgb(1, 1, 1) });
-        
         const dims = embeddedLogo.scale(1);
         // Zone de pose : 180 × 65 pt en haut à gauche (40 → 220 pt, y 505 → 570 pt),
         // centrée dans la zone, sous le cache blanc (35 → 335, y 497 → 580).

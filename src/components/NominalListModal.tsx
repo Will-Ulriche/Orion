@@ -13,11 +13,23 @@ import {
   buildNominalListPdf, loadNominalListAssets,
   type NominalListAssets,
 } from '../lib/nominalListPdf';
+import { prepareLogoForPdf } from '../lib/schoolLogo';
 import { getCurrentSchoolId } from '../contexts/AuthContext';
 
 // Module-level cache (persists across modal open/close)
 let _nlAssetsCache: NominalListAssets | null = null;
 let _nlAssetsCacheSchoolId: string | null = null;
+
+function clearNominalListAssetsCache() {
+  _nlAssetsCache = null;
+  _nlAssetsCacheSchoolId = null;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('orion:school-settings-updated', clearNominalListAssetsCache);
+  window.addEventListener('orion:school-changed', clearNominalListAssetsCache);
+  window.addEventListener('orion:sync-completed', clearNominalListAssetsCache);
+}
 
 interface NominalListModalProps {
   classes: NominalListClassInput[];
@@ -118,33 +130,51 @@ export default function NominalListModal({
     [classes, selectedClass]
   );
 
-  // Assets cache
+  // Assets cache (invalidé dès que les paramètres de l'école changent)
   useEffect(() => {
     const effectSchoolId = schoolId ?? getCurrentSchoolId();
-    if (_nlAssetsCache && _nlAssetsCacheSchoolId === effectSchoolId) {
-      setAssets(_nlAssetsCache);
-      return;
-    }
     let cancelled = false;
-    Promise.all([
-      loadNominalListAssets(),
-      invoke<any>("get_school_settings", { schoolId: effectSchoolId }).catch(() => null)
-    ])
-      .then(([a, school]) => {
+
+    const loadAssets = async (forceReload = false) => {
+      if (!forceReload && _nlAssetsCache && _nlAssetsCacheSchoolId === effectSchoolId) {
+        setAssets(_nlAssetsCache);
+        return;
+      }
+      try {
+        const [a, school] = await Promise.all([
+          loadNominalListAssets(),
+          invoke<any>('get_school_settings', { schoolId: effectSchoolId }).catch(() => null),
+        ]);
+        const logo = await prepareLogoForPdf(school?.logo_url);
         if (cancelled) return;
-        const merged = school?.logo_url ? { ...a, logo: school.logo_url } : a;
+        const merged: NominalListAssets = { ...a, logo, watermark: logo };
         _nlAssetsCache = merged;
         _nlAssetsCacheSchoolId = effectSchoolId;
         setAssets(merged);
         if (school?.name) setSchoolName(school.name);
-      })
-      .catch(e => {
+      } catch (e) {
         console.error(e);
         if (cancelled) return;
         setAssets({ logo: '', qr: '', watermark: '' });
         onError(`Images du modèle indisponibles : ${String(e)} - aperçu généré sans logo.`);
-      });
-    return () => { cancelled = true; };
+      }
+    };
+
+    void loadAssets(false);
+
+    const handleSettingsUpdated = () => {
+      clearNominalListAssetsCache();
+      void loadAssets(true);
+    };
+    window.addEventListener('orion:school-settings-updated', handleSettingsUpdated);
+    window.addEventListener('orion:school-changed', handleSettingsUpdated);
+    window.addEventListener('orion:sync-completed', handleSettingsUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('orion:school-settings-updated', handleSettingsUpdated);
+      window.removeEventListener('orion:school-changed', handleSettingsUpdated);
+      window.removeEventListener('orion:sync-completed', handleSettingsUpdated);
+    };
   }, [onError, schoolId]);
 
   const filtered = useMemo(() => {

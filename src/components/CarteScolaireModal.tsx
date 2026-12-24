@@ -17,6 +17,7 @@ import {
   type CarteScolaireData,
 } from '../lib/carteScolairePdf';
 import type { ReceiptSchoolInfo } from '../lib/receiptPdf';
+import { prepareLogoForPdf } from '../lib/schoolLogo';
 
 const deaccent = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
@@ -61,16 +62,33 @@ export default function CarteScolaireModal({
   const [freshSchool, setFreshSchool] = useState<ReceiptSchoolInfo>(school);
 
   useEffect(() => {
-    setFreshSchool(school);
-  }, [school]);
+    let cancelled = false;
+    const applySchool = async (s: Partial<ReceiptSchoolInfo>) => {
+      const logo_url = await prepareLogoForPdf(s.logo_url);
+      if (!cancelled) setFreshSchool(prev => ({ ...prev, ...s, logo_url }));
+    };
 
-  useEffect(() => {
-    invoke<Partial<ReceiptSchoolInfo>>('get_school_settings', { schoolId })
-      .then(s => {
-        if (s) setFreshSchool(prev => ({ ...prev, ...s }));
-      })
-      .catch(() => {});
-  }, [schoolId]);
+    void applySchool(school);
+
+    const loadSettings = () => {
+      invoke<Partial<ReceiptSchoolInfo>>('get_school_settings', { schoolId })
+        .then(s => {
+          if (s) void applySchool(s);
+        })
+        .catch(() => {});
+    };
+
+    loadSettings();
+    window.addEventListener('orion:school-settings-updated', loadSettings);
+    window.addEventListener('orion:school-changed', loadSettings);
+    window.addEventListener('orion:sync-completed', loadSettings);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('orion:school-settings-updated', loadSettings);
+      window.removeEventListener('orion:school-changed', loadSettings);
+      window.removeEventListener('orion:sync-completed', loadSettings);
+    };
+  }, [school, schoolId]);
 
   // ── Classes regroupées (colonne gauche) ────────────────────────────────────
   const classList = useMemo(() => {
