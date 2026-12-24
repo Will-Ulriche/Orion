@@ -1,6 +1,6 @@
 import {
-  X, Download, RefreshCw, CheckCircle2, AlertTriangle, Sparkles,
-  ArrowRight, ShieldCheck, HardDriveDownload, Rocket, Info
+  X, Download, RefreshCw, CheckCircle2, AlertTriangle,
+  ArrowRight, HardDriveDownload, Rocket, Info
 } from 'lucide-react';
 import { useUpdater } from '../contexts/UpdateContext';
 
@@ -84,8 +84,8 @@ export default function UpdateModal() {
           {/* 2. ÉTAT : MISE À JOUR DISPONIBLE */}
           {status === 'available' && updateInfo && (
             <div className="space-y-4">
-              <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold text-blue-300 uppercase tracking-wider bg-blue-500/15 border border-blue-500/30 rounded-md px-2 py-0.5">
-                <Sparkles size={11} /> Nouvelle version disponible
+              <span className="inline-flex items-center text-[10.5px] font-bold text-blue-300 uppercase tracking-wider bg-blue-500/15 border border-blue-500/30 rounded-md px-2 py-0.5">
+                Nouvelle version disponible
               </span>
 
               {/* Bannière de comparaison des versions */}
@@ -102,8 +102,8 @@ export default function UpdateModal() {
                 </div>
 
                 <div className="text-right">
-                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
-                    <Sparkles size={11} /> Nouvelle version
+                  <span className="inline-flex items-center text-[11px] font-bold text-emerald-400 uppercase tracking-wider">
+                    Nouvelle version
                   </span>
                   <div className="text-base font-bold text-white flex items-center gap-1.5 justify-end">
                     <span>v{updateInfo.version}</span>
@@ -147,13 +147,6 @@ export default function UpdateModal() {
                   <p>{errorMessage}</p>
                 </div>
               )}
-
-              <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-start gap-2.5 text-xs text-blue-300">
-                <ShieldCheck size={16} className="flex-shrink-0 mt-0.5 text-blue-400" />
-                <p>
-                  La signature cryptographique est vérifiée automatiquement par Orion. Aucun téléchargement ne démarre sans votre confirmation.
-                </p>
-              </div>
             </div>
           )}
 
