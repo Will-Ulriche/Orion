@@ -77,8 +77,12 @@ export default function BulletinModal({
   useEffect(() => {
     let cancelled = false;
     const applySchool = async (s: Partial<ReceiptSchoolInfo>) => {
-      const logo_url = await prepareLogoForPdf(s.logo_url);
-      if (!cancelled) setFreshSchool(prev => ({ ...prev, ...s, logo_url }));
+      const [logo_url, stamp_url, signature_url] = await Promise.all([
+        prepareLogoForPdf(s.logo_url),
+        prepareLogoForPdf(s.stamp_url),
+        prepareLogoForPdf(s.signature_url),
+      ]);
+      if (!cancelled) setFreshSchool(prev => ({ ...prev, ...s, logo_url, stamp_url, signature_url }));
     };
 
     void applySchool(school);

@@ -1,8 +1,7 @@
 import { jsPDF } from 'jspdf';
 // `?inline` : images embarquées en data-URI au build (WebView Tauri sans fetch,
-// cf. nominalListPdf) — QR et signature du modèle de fiche.
+// cf. nominalListPdf) — QR du modèle de fiche.
 import qrAsset from '../assets/orion_qr.png?inline';
-import signatureAsset from '../assets/orion_signature.png?inline';
 import type { ReceiptSchoolInfo } from './receiptPdf';
 import { addLogoImageSafe } from './schoolLogo';
 
@@ -333,7 +332,10 @@ const drawFooter = (doc: jsPDF, school: ReceiptSchoolInfo): void => {
   doc.setLineWidth(0.84);
   doc.line(X(388.6), Y(HEAD_BASELINE + 1.1), X(388.6) + w, Y(HEAD_BASELINE + 1.1));
 
-  addImageSafe(doc, school.signature_url || signatureAsset, X(SIG_BOX.x), Y(SIG_BOX.y), X(SIG_BOX.w), Y(SIG_BOX.h));
+  // Signature du responsable (depuis Paramètres ; aucun repli noir orion_signature.png).
+  if (school.signature_url) {
+    addImageSafe(doc, school.signature_url, X(SIG_BOX.x), Y(SIG_BOX.y), X(SIG_BOX.w), Y(SIG_BOX.h));
+  }
 };
 
 // ── Construction ─────────────────────────────────────────────────────────────

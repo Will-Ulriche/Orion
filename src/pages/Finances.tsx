@@ -6,7 +6,7 @@ import { buildReceiptHtml, buildReceiptFileName, type ReceiptSchoolInfo, type Bu
 import { saveFinanceReportPdf } from '../lib/financeReportPdf';
 import { nextPaint } from '../utils/ui';
 import {
-  AlertCircle, Banknote, CalendarClock, Check, CheckCircle2, ChevronDown, Coins,
+  AlertCircle, Banknote, CalendarClock, Check, ChevronDown,
   FileDown, List, Loader2, Lock, Pencil, Plus, Printer, Receipt, RefreshCw, Search, Trash2,
   TrendingUp, UserX, Users, Wallet, X,
 } from 'lucide-react';
@@ -127,6 +127,7 @@ export default function Finances() {
   const { selectedYear } = useYear();
 
   const [activeTab, setActiveTab] = useState<'grille' | 'paiements' | 'dashboard'>('dashboard');
+  const [dashView, setDashView] = useState<'classes' | 'debtors'>('classes');
   const [currency, setCurrency] = useState('XOF');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -272,6 +273,7 @@ export default function Finances() {
 
   // ══════════════ ONGLET 1 : GRILLE TARIFAIRE ══════════════
   const [feeSearch, setFeeSearch] = useState('');
+  const [feeScopeFilter, setFeeScopeFilter] = useState<'ALL_FEES' | 'GLOBAL' | 'SCOPED'>('ALL_FEES');
   const [showFeeForm, setShowFeeForm] = useState(false);
   const [editingFee, setEditingFee] = useState<FeeStructure | null>(null);
   const [feeForm, setFeeForm] = useState({
@@ -360,13 +362,23 @@ export default function Finances() {
 
   const filteredFees = useMemo(() => {
     const q = feeSearch.trim().toLowerCase();
-    if (!q) return fees;
-    return fees.filter(f =>
-      f.name.toLowerCase().includes(q) ||
-      labelOf(FEE_TYPES, f.fee_type).toLowerCase().includes(q) ||
-      (f.class_name ?? '').toLowerCase().includes(q)
-    );
-  }, [fees, feeSearch]);
+    return fees.filter(f => {
+      if (feeScopeFilter === 'GLOBAL' && f.applies_to !== 'ALL') return false;
+      if (feeScopeFilter === 'SCOPED' && f.applies_to === 'ALL') return false;
+      if (!q) return true;
+      return (
+        f.name.toLowerCase().includes(q) ||
+        labelOf(FEE_TYPES, f.fee_type).toLowerCase().includes(q) ||
+        (f.class_name ?? '').toLowerCase().includes(q) ||
+        (f.level ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [fees, feeSearch, feeScopeFilter]);
+
+  const globalFeesCount = useMemo(() => fees.filter(f => f.applies_to === 'ALL').length, [fees]);
+  const scopedFeesCount = useMemo(() => fees.filter(f => f.applies_to !== 'ALL').length, [fees]);
+  const globalFees = useMemo(() => filteredFees.filter(f => f.applies_to === 'ALL'), [filteredFees]);
+  const scopedFees = useMemo(() => filteredFees.filter(f => f.applies_to !== 'ALL'), [filteredFees]);
 
   const globalFeesTotal = useMemo(
     () => fees.filter(f => f.applies_to === 'ALL').reduce((sum, f) => sum + f.amount, 0),
@@ -623,8 +635,7 @@ export default function Finances() {
       {/* En-tête */}
       <div className="mb-5 flex items-start justify-between flex-shrink-0 gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-[#1e293b] tracking-tight flex items-center gap-2">
-            <Coins size={24} className="text-[#4f46e5]" />
+          <h2 className="text-2xl font-bold text-[#1e293b] tracking-tight">
             Finances &amp; Paiements
           </h2>
           <p className="text-slate-500 mt-0.5 text-[13px]">
@@ -711,118 +722,147 @@ export default function Finances() {
           <>
             {/* ─────────── GRILLE TARIFAIRE ─────────── */}
             {activeTab === 'grille' && (
-              <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 pb-8 custom-scrollbar">
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div className="bg-white border border-slate-100 rounded-2xl p-4 shadow-[0_2px_10px_-3px_rgba(0,0,0,0.05)]">
-                    <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Frais globaux</p>
-                    <p className="text-xl font-bold text-slate-800 mt-1">{formatMoney(globalFeesTotal)}</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5">Appliqués à tous les élèves</p>
+              <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 pb-6 custom-scrollbar">
+                {/* Barre compacte : recherche + filtre portée + total global */}
+                <div className="bg-white rounded-2xl border border-slate-100 shadow-[0_1px_4px_rgba(0,0,0,0.03)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[240px]">
+                    <div className="relative flex-1 min-w-[200px] max-w-xs">
+                      <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                      <input
+                        type="text"
+                        placeholder="Rechercher un frais ou une classe..."
+                        value={feeSearch}
+                        onChange={e => setFeeSearch(e.target.value)}
+                        className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[13px] outline-none focus:bg-white focus:ring-2 focus:ring-[#4f46e5]/15 focus:border-[#4f46e5] placeholder:text-slate-400 text-slate-700"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1 bg-slate-100/80 p-0.5 rounded-lg">
+                      {([
+                        { id: 'ALL_FEES', label: `Tous (${fees.length})` },
+                        { id: 'GLOBAL', label: `Globaux (${globalFeesCount})` },
+                        { id: 'SCOPED', label: `Par classe (${scopedFeesCount})` },
+                      ] as const).map(opt => (
+                        <button
+                          key={opt.id}
+                          onClick={() => setFeeScopeFilter(opt.id)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                            feeScopeFilter === opt.id
+                              ? 'bg-white text-slate-800 shadow-xs'
+                              : 'text-slate-500 hover:text-slate-700'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="bg-white border border-slate-100 rounded-2xl p-4 shadow-[0_2px_10px_-3px_rgba(0,0,0,0.05)]">
-                    <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Frais par classe</p>
-                    <p className="text-xl font-bold text-slate-800 mt-1">{fees.filter(f => f.applies_to === 'CLASS').length}</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5">Spécifiques à une classe</p>
-                  </div>
-                  <div className="bg-white border border-slate-100 rounded-2xl p-4 shadow-[0_2px_10px_-3px_rgba(0,0,0,0.05)]">
-                    <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Avec échéance</p>
-                    <p className="text-xl font-bold text-slate-800 mt-1">{fees.filter(f => f.due_date).length}</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5">Frais avec date limite</p>
+                  <div className="text-right">
+                    <span className="text-[11px] text-slate-400 mr-2">Total global</span>
+                    <span className="text-sm font-bold text-slate-800 tabular-nums">{formatMoney(globalFeesTotal)}</span>
                   </div>
                 </div>
 
-                <div className="relative">
-                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                    <Search size={15} />
+                {/* État chargement / vide */}
+                {loading && fees.length === 0 ? (
+                  <div className="bg-white rounded-2xl border border-slate-100 p-10 text-center text-slate-400 text-sm">
+                    Chargement de la grille...
                   </div>
-                  <input
-                    type="text"
-                    placeholder="Rechercher un frais, un type, une classe..."
-                    value={feeSearch}
-                    onChange={e => setFeeSearch(e.target.value)}
-                    className="w-full max-w-sm pl-9 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-[13.5px] outline-none focus:ring-2 focus:ring-[#4f46e5]/20 focus:border-[#4f46e5] placeholder:text-slate-400 text-slate-700"
-                  />
-                </div>
-
-                <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-[13px]">
-                      <thead>
-                        <tr className="border-b border-slate-100">
-                          <th className="py-3.5 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Libellé</th>
-                          <th className="py-3.5 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Type</th>
-                          <th className="py-3.5 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Montant</th>
-                          <th className="py-3.5 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Applicable à</th>
-                          <th className="py-3.5 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Échéance</th>
-                          <th className="py-3.5 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {loading && fees.length === 0 ? (
-                          <tr><td colSpan={6} className="p-10 text-center text-slate-400 text-sm">Chargement de la grille...</td></tr>
-                        ) : filteredFees.length === 0 ? (
-                          <tr>
-                            <td colSpan={6} className="p-10 text-center">
-                              <div className="flex flex-col items-center gap-2 text-slate-400">
-                                <Wallet size={36} strokeWidth={1} className="opacity-40" />
-                                <p className="text-sm font-medium text-slate-500">
-                                  {fees.length === 0 ? 'Aucune grille tarifaire pour cette année' : 'Aucun frais trouvé'}
-                                </p>
-                                {fees.length === 0 && (
-                                  <button onClick={() => openFeeForm()} disabled={isYearLocked} className="mt-2 flex items-center gap-2 bg-[#4f46e5] text-white px-4 py-2 rounded-xl text-sm font-medium">
-                                    <Plus size={14} /> Définir un premier frais
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredFees.map(fee => (
-                            <tr key={fee.id} className="border-b border-slate-50 hover:bg-slate-50/60 transition-colors">
-                              <td className="py-3.5 px-5 font-bold text-slate-800">
-                                {fee.name}
-                                {!fee.is_mandatory && (
-                                  <span className="ml-2 text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">OPTION</span>
-                                )}
-                              </td>
-                              <td className="py-3.5 px-5 text-slate-600">{labelOf(FEE_TYPES, fee.fee_type)}</td>
-                              <td className="py-3.5 px-5 text-right font-semibold text-slate-800">{formatMoney(fee.amount)}</td>
-                              <td className="py-3.5 px-5">
-                                {fee.applies_to === 'ALL' ? (
-                                  <span className="inline-block px-2 py-0.5 rounded-md bg-[#ede9fe] text-[#6d28d9] text-[11px] font-bold">Tous les élèves</span>
-                                ) : fee.applies_to === 'CLASS' ? (
-                                  <span className="inline-block px-2 py-0.5 rounded-md bg-[#e0f2fe] text-[#0369a1] text-[11px] font-bold">{fee.class_name || 'Classe'}</span>
-                                ) : (
-                                  <span className="inline-block px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 text-[11px] font-bold">Niveau {fee.level}</span>
-                                )}
-                              </td>
-                              <td className="py-3.5 px-5 text-slate-600">{formatDate(fee.due_date)}</td>
-                              <td className="py-3.5 px-5">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  <button
-                                    onClick={() => openFeeForm(fee)}
-                                    disabled={isYearLocked}
-                                    title="Modifier"
-                                    className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-50 hover:bg-[#fef9c3] hover:text-[#a16207] text-slate-400 transition-colors disabled:opacity-40"
-                                  >
-                                    <Pencil size={14} />
-                                  </button>
-                                  <button
-                                    onClick={() => handleDeleteFee(fee)}
-                                    disabled={isYearLocked}
-                                    title="Supprimer"
-                                    className="w-8 h-8 flex items-center justify-center rounded-lg bg-slate-50 hover:bg-red-50 hover:text-red-500 text-slate-400 transition-colors disabled:opacity-40"
-                                  >
-                                    <Trash2 size={14} />
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
+                ) : filteredFees.length === 0 ? (
+                  <div className="bg-white rounded-2xl border border-slate-100 p-10 flex flex-col items-center gap-2 text-slate-400">
+                    <Wallet size={32} strokeWidth={1.2} className="opacity-40" />
+                    <p className="text-sm font-medium text-slate-500">
+                      {fees.length === 0 ? 'Aucun frais défini pour cette année' : 'Aucun frais ne correspond à la recherche'}
+                    </p>
+                    {fees.length === 0 && (
+                      <button onClick={() => openFeeForm()} disabled={isYearLocked} className="mt-2 flex items-center gap-2 bg-[#4f46e5] text-white px-4 py-2 rounded-xl text-sm font-medium">
+                        <Plus size={14} /> Définir un premier frais
+                      </button>
+                    )}
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-4">
+                    {[
+                      { key: 'global', title: 'Frais globaux', subtitle: 'Appliqués à tous les élèves', items: globalFees, total: globalFees.reduce((s, f) => s + f.amount, 0) },
+                      { key: 'scoped', title: 'Frais spécifiques', subtitle: 'Par classe ou niveau', items: scopedFees, total: null as number | null },
+                    ]
+                      .filter(section => section.items.length > 0)
+                      .map(section => (
+                        <div key={section.key} className="bg-white rounded-2xl border border-slate-100 shadow-[0_1px_4px_rgba(0,0,0,0.03)] overflow-hidden">
+                          <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/50">
+                            <div className="flex items-baseline gap-2">
+                              <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider">{section.title}</h4>
+                              <span className="text-[11px] text-slate-400">{section.subtitle}</span>
+                            </div>
+                            <span className="text-[11px] font-semibold text-slate-500 tabular-nums">
+                              {section.total !== null ? formatMoney(section.total) : `${section.items.length} frais`}
+                            </span>
+                          </div>
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse text-[13px]">
+                              <thead>
+                                <tr className="border-b border-slate-100 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                                  <th className="py-2.5 px-4">Frais</th>
+                                  <th className="py-2.5 px-4">Portée</th>
+                                  <th className="py-2.5 px-4 text-right">Montant</th>
+                                  <th className="py-2.5 px-4 text-right w-24">Actions</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {section.items.map(fee => (
+                                  <tr key={fee.id} className="border-b border-slate-50 last:border-b-0 hover:bg-slate-50/60 transition-colors">
+                                    <td className="py-2.5 px-4">
+                                      <div className="flex items-center gap-2">
+                                        <span className="font-semibold text-slate-800">{fee.name}</span>
+                                        {!fee.is_mandatory && (
+                                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">Option</span>
+                                        )}
+                                      </div>
+                                      <p className="text-[11px] text-slate-400 mt-0.5">
+                                        {labelOf(FEE_TYPES, fee.fee_type)}
+                                        {fee.due_date ? ` · Échéance ${formatDate(fee.due_date)}` : ''}
+                                      </p>
+                                    </td>
+                                    <td className="py-2.5 px-4">
+                                      {fee.applies_to === 'ALL' ? (
+                                        <span className="inline-block px-2 py-0.5 rounded-md bg-violet-50 text-violet-700 text-[11px] font-semibold">Tous</span>
+                                      ) : fee.applies_to === 'CLASS' ? (
+                                        <span className="inline-block px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 text-[11px] font-semibold">{fee.class_name || 'Classe'}</span>
+                                      ) : (
+                                        <span className="inline-block px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 text-[11px] font-semibold">Niveau {fee.level}</span>
+                                      )}
+                                    </td>
+                                    <td className="py-2.5 px-4 text-right font-semibold text-slate-800 whitespace-nowrap tabular-nums">
+                                      {formatMoney(fee.amount)}
+                                    </td>
+                                    <td className="py-2.5 px-4">
+                                      <div className="flex items-center justify-end gap-1">
+                                        <button
+                                          onClick={() => openFeeForm(fee)}
+                                          disabled={isYearLocked}
+                                          title="Modifier"
+                                          className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:bg-amber-50 hover:text-amber-700 transition-colors disabled:opacity-40 cursor-pointer"
+                                        >
+                                          <Pencil size={13} />
+                                        </button>
+                                        <button
+                                          onClick={() => handleDeleteFee(fee)}
+                                          disabled={isYearLocked}
+                                          title="Supprimer"
+                                          className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-500 transition-colors disabled:opacity-40 cursor-pointer"
+                                        >
+                                          <Trash2 size={13} />
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1046,123 +1086,163 @@ export default function Finances() {
                   <p className="text-sm">Aucune donnée financière disponible.</p>
                 </div>
               ) : (
-                <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 pb-8 custom-scrollbar">
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-                    <div className="bg-white border border-slate-100 rounded-2xl p-4 shadow-[0_2px_10px_-3px_rgba(0,0,0,0.05)]">
-                      <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
-                        <Wallet size={12} /> Total attendu
-                      </p>
-                      <p className="text-xl font-bold text-slate-800 mt-1">{formatMoney(dashboard.total_due)}</p>
+                <div className="flex-1 min-h-0 overflow-y-auto space-y-5 pr-1 pb-6 custom-scrollbar">
+                  {/* Synthèse KPI compacte (1 seule ligne) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                    <div className="bg-white border border-slate-100 rounded-2xl px-4 py-3.5 shadow-[0_1px_4px_rgba(0,0,0,0.03)]">
+                      <p className="text-[11px] font-medium text-slate-400">Total encaissé</p>
+                      <p className="text-xl font-bold text-emerald-600 mt-0.5 tabular-nums">{formatMoney(dashboard.total_paid)}</p>
+                      {dashboard.cancelled_payment_count > 0 && (
+                        <p className="text-[11px] text-slate-400 mt-0.5">{dashboard.cancelled_payment_count} annulé(s)</p>
+                      )}
+                    </div>
+                    <div className="bg-white border border-slate-100 rounded-2xl px-4 py-3.5 shadow-[0_1px_4px_rgba(0,0,0,0.03)]">
+                      <p className="text-[11px] font-medium text-slate-400">Reste à recouvrer</p>
+                      <p className="text-xl font-bold text-red-500 mt-0.5 tabular-nums">{formatMoney(Math.max(0, dashboard.remaining_balance))}</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">{dashboard.debtors.length} élève(s)</p>
+                    </div>
+                    <div className="bg-white border border-slate-100 rounded-2xl px-4 py-3.5 shadow-[0_1px_4px_rgba(0,0,0,0.03)]">
+                      <p className="text-[11px] font-medium text-slate-400">Total attendu</p>
+                      <p className="text-xl font-bold text-slate-800 mt-0.5 tabular-nums">{formatMoney(dashboard.total_due)}</p>
                       <p className="text-[11px] text-slate-400 mt-0.5">{dashboard.student_count} élève(s) actif(s)</p>
                     </div>
-                    <div className="bg-white border border-slate-100 rounded-2xl p-4 shadow-[0_2px_10px_-3px_rgba(0,0,0,0.05)]">
-                      <p className="text-[11px] font-bold text-emerald-500 uppercase tracking-wider flex items-center gap-1.5">
-                        <CheckCircle2 size={12} /> Total encaissé
-                      </p>
-                      <p className="text-xl font-bold text-emerald-600 mt-1">{formatMoney(dashboard.total_paid)}</p>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        {dashboard.cancelled_payment_count} paiement(s) annulé(s)
-                      </p>
-                    </div>
-                    <div className="bg-white border border-slate-100 rounded-2xl p-4 shadow-[0_2px_10px_-3px_rgba(0,0,0,0.05)]">
-                      <p className="text-[11px] font-bold text-red-400 uppercase tracking-wider flex items-center gap-1.5">
-                        <AlertCircle size={12} /> Reste à recouvrer
-                      </p>
-                      <p className="text-xl font-bold text-red-500 mt-1">{formatMoney(Math.max(0, dashboard.remaining_balance))}</p>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        {dashboard.debtors.length} élève(s) concerné(s)
-                      </p>
-                    </div>
-                    <div className="bg-white border border-slate-100 rounded-2xl p-4 shadow-[0_2px_10px_-3px_rgba(0,0,0,0.05)]">
-                      <p className="text-[11px] font-bold text-[#4f46e5] uppercase tracking-wider flex items-center gap-1.5">
-                        <TrendingUp size={12} /> Taux de recouvrement
-                      </p>
-                      <p className="text-xl font-bold text-[#4f46e5] mt-1">{dashboard.recovery_rate.toFixed(1)} %</p>
+                    <div className="bg-white border border-slate-100 rounded-2xl px-4 py-3.5 shadow-[0_1px_4px_rgba(0,0,0,0.03)]">
+                      <div className="flex items-baseline justify-between">
+                        <p className="text-[11px] font-medium text-slate-400">Recouvrement</p>
+                        <span className="text-base font-bold text-[#4f46e5] tabular-nums">{dashboard.recovery_rate.toFixed(1)} %</span>
+                      </div>
                       <div className="h-1.5 bg-slate-100 rounded-full mt-2 overflow-hidden">
                         <div
                           className="h-full bg-[#4f46e5] rounded-full transition-all"
                           style={{ width: `${Math.min(100, Math.max(0, dashboard.recovery_rate))}%` }}
                         />
                       </div>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-3">
-                    <button
-                      onClick={() => setActiveTab('paiements')}
-                      className="bg-emerald-50 border border-emerald-100 rounded-2xl p-4 text-left hover:border-emerald-300 transition-colors"
-                    >
-                      <p className="text-[11px] font-bold text-emerald-600 uppercase tracking-wider">Soldés</p>
-                      <p className="text-xl font-bold text-emerald-700 mt-0.5">{dashboard.settled_count}</p>
-                    </button>
-                    <div className="bg-amber-50 border border-amber-100 rounded-2xl p-4">
-                      <p className="text-[11px] font-bold text-amber-600 uppercase tracking-wider">Paiements partiels</p>
-                      <p className="text-xl font-bold text-amber-700 mt-0.5">{dashboard.partial_count}</p>
-                    </div>
-                    <div className="bg-red-50 border border-red-100 rounded-2xl p-4">
-                      <p className="text-[11px] font-bold text-red-600 uppercase tracking-wider">Impayés</p>
-                      <p className="text-xl font-bold text-red-700 mt-0.5">{dashboard.unpaid_count}</p>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4 items-start">
-                    {/* Situation par classe */}
-                    <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-                      <div className="px-5 py-3.5 border-b border-slate-100">
-                        <h4 className="text-sm font-bold text-slate-800">Recouvrement par classe</h4>
+                      <div className="flex items-center gap-3 mt-2.5 text-[11px]">
+                        <span className="text-emerald-600 font-medium">{dashboard.settled_count} soldés</span>
+                        <span className="text-amber-600 font-medium">{dashboard.partial_count} partiels</span>
+                        <span className="text-red-500 font-medium">{dashboard.unpaid_count} impayés</span>
                       </div>
-                      {dashboard.by_class.length === 0 ? (
-                        <p className="p-8 text-center text-slate-400 text-sm">Aucun élève inscrit pour cette année.</p>
+                    </div>
+                  </div>
+
+                  {/* Panneau principal épuré + modes d'encaissement */}
+                  <div className="grid grid-cols-1 lg:grid-cols-[1fr_280px] gap-4 items-start">
+                    <div className="bg-white rounded-2xl border border-slate-100 shadow-[0_1px_4px_rgba(0,0,0,0.03)] overflow-hidden">
+                      <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1 bg-slate-100/80 p-0.5 rounded-lg">
+                          <button
+                            onClick={() => setDashView('classes')}
+                            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                              dashView === 'classes'
+                                ? 'bg-white text-slate-800 shadow-xs'
+                                : 'text-slate-500 hover:text-slate-700'
+                            }`}
+                          >
+                            Par classe
+                          </button>
+                          <button
+                            onClick={() => setDashView('debtors')}
+                            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                              dashView === 'debtors'
+                                ? 'bg-white text-slate-800 shadow-xs'
+                                : 'text-slate-500 hover:text-slate-700'
+                            }`}
+                          >
+                            Reliquats ({dashboard.debtors.length})
+                          </button>
+                        </div>
+                        {dashView === 'debtors' && dashboard.debtors.length >= 100 && (
+                          <span className="text-[11px] text-slate-400">100 premiers</span>
+                        )}
+                      </div>
+
+                      {dashView === 'classes' ? (
+                        dashboard.by_class.length === 0 ? (
+                          <p className="p-8 text-center text-slate-400 text-sm">Aucun élève inscrit pour cette année.</p>
+                        ) : (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse text-[13px]">
+                              <thead>
+                                <tr className="border-b border-slate-100 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                                  <th className="py-2.5 px-4">Classe</th>
+                                  <th className="py-2.5 px-4 text-right">Encaissé</th>
+                                  <th className="py-2.5 px-4 text-right">Reliquat</th>
+                                  <th className="py-2.5 px-4 w-36">Taux</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {dashboard.by_class.map(c => {
+                                  const rate = c.total_due > 0 ? (c.total_paid / c.total_due) * 100 : 100;
+                                  return (
+                                    <tr key={c.class_id ?? 'none'} className="border-b border-slate-50 last:border-b-0 hover:bg-slate-50/60 transition-colors">
+                                      <td className="py-2.5 px-4">
+                                        <span className="font-semibold text-slate-800">{c.class_name}</span>
+                                        <span className="text-[11px] text-slate-400 ml-2">{c.student_count} él.</span>
+                                      </td>
+                                      <td className="py-2.5 px-4 text-right text-emerald-600 font-medium whitespace-nowrap tabular-nums">{formatMoney(c.total_paid)}</td>
+                                      <td className="py-2.5 px-4 text-right text-red-500 font-medium whitespace-nowrap tabular-nums">
+                                        {formatMoney(Math.max(0, c.remaining_balance))}
+                                      </td>
+                                      <td className="py-2.5 px-4">
+                                        <div className="flex items-center gap-2">
+                                          <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                                            <div
+                                              className={`h-full rounded-full ${rate >= 100 ? 'bg-emerald-500' : rate >= 50 ? 'bg-amber-500' : 'bg-red-500'}`}
+                                              style={{ width: `${Math.min(100, Math.max(0, rate))}%` }}
+                                            />
+                                          </div>
+                                          <span className="text-[11px] text-slate-500 w-9 text-right tabular-nums">{rate.toFixed(0)}%</span>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )
+                      ) : dashboard.debtors.length === 0 ? (
+                        <p className="p-8 text-center text-slate-400 text-sm">Tous les élèves sont à jour.</p>
                       ) : (
                         <div className="overflow-x-auto">
                           <table className="w-full text-left border-collapse text-[13px]">
                             <thead>
-                              <tr className="border-b border-slate-100">
-                                <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Classe</th>
-                                <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-center">Élèves</th>
-                                <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Dû</th>
-                                <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Encaissé</th>
-                                <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Reliquat</th>
-                                <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Progression</th>
+                              <tr className="border-b border-slate-100 text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                                <th className="py-2.5 px-4">Élève</th>
+                                <th className="py-2.5 px-4 text-right">Reliquat</th>
+                                <th className="py-2.5 px-4 w-24">Statut</th>
                               </tr>
                             </thead>
                             <tbody>
-                              {dashboard.by_class.map(c => {
-                                const rate = c.total_due > 0 ? (c.total_paid / c.total_due) * 100 : 100;
-                                return (
-                                  <tr key={c.class_id ?? 'none'} className="border-b border-slate-50 hover:bg-slate-50/60 transition-colors">
-                                    <td className="py-3 px-5 font-semibold text-slate-800">{c.class_name}</td>
-                                    <td className="py-3 px-5 text-center text-slate-600">{c.student_count}</td>
-                                    <td className="py-3 px-5 text-right text-slate-700 whitespace-nowrap">{formatMoney(c.total_due)}</td>
-                                    <td className="py-3 px-5 text-right text-emerald-600 font-semibold whitespace-nowrap">{formatMoney(c.total_paid)}</td>
-                                    <td className="py-3 px-5 text-right text-red-500 font-semibold whitespace-nowrap">
-                                      {formatMoney(Math.max(0, c.remaining_balance))}
-                                    </td>
-                                    <td className="py-3 px-5 w-40">
-                                      <div className="flex items-center gap-2">
-                                        <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                                          <div
-                                            className={`h-full rounded-full ${rate >= 100 ? 'bg-emerald-500' : rate >= 50 ? 'bg-amber-500' : 'bg-red-500'}`}
-                                            style={{ width: `${Math.min(100, Math.max(0, rate))}%` }}
-                                          />
-                                        </div>
-                                        <span className="text-[11px] text-slate-400 w-10 text-right">{rate.toFixed(0)}%</span>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                );
-                              })}
+                              {dashboard.debtors.map(d => (
+                                <tr
+                                  key={d.enrollment_id}
+                                  onClick={() => goToStudent(d.student_id)}
+                                  className="border-b border-slate-50 last:border-b-0 hover:bg-slate-50/60 transition-colors cursor-pointer"
+                                >
+                                  <td className="py-2.5 px-4">
+                                    <p className="font-semibold text-slate-800">{d.last_name} {d.first_name}</p>
+                                    <p className="text-[11px] text-slate-400">{d.class_name} · Payé {formatMoney(d.total_paid)} / {formatMoney(d.total_due)}</p>
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right text-red-500 font-semibold whitespace-nowrap tabular-nums">{formatMoney(d.remaining_balance)}</td>
+                                  <td className="py-2.5 px-4">
+                                    <span className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold ${d.status === 'PARTIEL' ? 'bg-amber-50 text-amber-600' : 'bg-red-50 text-red-600'}`}>
+                                      {d.status === 'PARTIEL' ? 'Partiel' : 'Impayé'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
                             </tbody>
                           </table>
                         </div>
                       )}
                     </div>
 
-                    {/* Modes de paiement */}
-                    <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-5">
-                      <h4 className="text-sm font-bold text-slate-800 mb-3">Modes d'encaissement</h4>
+                    {/* Modes d'encaissement */}
+                    <div className="bg-white rounded-2xl border border-slate-100 shadow-[0_1px_4px_rgba(0,0,0,0.03)] p-4">
+                      <h4 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">Modes d'encaissement</h4>
                       {dashboard.by_method.length === 0 ? (
-                        <p className="text-sm text-slate-400">Aucun encaissement enregistré.</p>
+                        <p className="text-sm text-slate-400">Aucun encaissement.</p>
                       ) : (
                         <div className="space-y-3">
                           {dashboard.by_method.map(m => {
@@ -1170,67 +1250,18 @@ export default function Finances() {
                             return (
                               <div key={m.method}>
                                 <div className="flex items-center justify-between text-[12px] mb-1">
-                                  <span className="font-semibold text-slate-700">{labelOf(PAYMENT_METHODS, m.method)}</span>
-                                  <span className="text-slate-500">{formatMoney(m.amount)}</span>
+                                  <span className="font-medium text-slate-700">{labelOf(PAYMENT_METHODS, m.method)}</span>
+                                  <span className="text-slate-600 font-semibold tabular-nums">{formatMoney(m.amount)}</span>
                                 </div>
                                 <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
                                   <div className="h-full bg-[#4f46e5] rounded-full" style={{ width: `${share}%` }} />
                                 </div>
-                                <p className="text-[11px] text-slate-400 mt-0.5">{m.payment_count} paiement(s)</p>
                               </div>
                             );
                           })}
                         </div>
                       )}
                     </div>
-                  </div>
-
-                  {/* Reliquats */}
-                  <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
-                    <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between">
-                      <h4 className="text-sm font-bold text-slate-800">Élèves avec reliquat</h4>
-                      <span className="text-[11px] text-slate-400">
-                        {dashboard.debtors.length} élève(s){dashboard.debtors.length >= 100 ? ' (100 premiers)' : ''}
-                      </span>
-                    </div>
-                    {dashboard.debtors.length === 0 ? (
-                      <p className="p-8 text-center text-slate-400 text-sm">Aucun impayé : tous les élèves sont à jour.</p>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse text-[13px]">
-                          <thead>
-                            <tr className="border-b border-slate-100">
-                              <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Élève</th>
-                              <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Classe</th>
-                              <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Dû</th>
-                              <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Payé</th>
-                              <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider text-right">Reliquat</th>
-                              <th className="py-3 px-5 text-[11px] font-bold text-slate-400 uppercase tracking-wider">Situation</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {dashboard.debtors.map(d => (
-                              <tr
-                                key={d.enrollment_id}
-                                onClick={() => goToStudent(d.student_id)}
-                                className="border-b border-slate-50 hover:bg-slate-50/60 transition-colors cursor-pointer"
-                              >
-                                <td className="py-3 px-5 font-semibold text-slate-800">{d.last_name} {d.first_name}</td>
-                                <td className="py-3 px-5 text-slate-600">{d.class_name}</td>
-                                <td className="py-3 px-5 text-right text-slate-700 whitespace-nowrap">{formatMoney(d.total_due)}</td>
-                                <td className="py-3 px-5 text-right text-emerald-600 whitespace-nowrap">{formatMoney(d.total_paid)}</td>
-                                <td className="py-3 px-5 text-right text-red-500 font-semibold whitespace-nowrap">{formatMoney(d.remaining_balance)}</td>
-                                <td className="py-3 px-5">
-                                  <span className={`inline-block px-2 py-0.5 rounded-md text-[11px] font-bold ${d.status === 'PARTIEL' ? 'bg-amber-50 text-amber-600' : 'bg-red-50 text-red-600'}`}>
-                                    {d.status === 'PARTIEL' ? 'Partiel' : 'Impayé'}
-                                  </span>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
                   </div>
                 </div>
               )

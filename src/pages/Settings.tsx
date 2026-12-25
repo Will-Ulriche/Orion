@@ -267,7 +267,7 @@ export default function Settings() {
     <div className="w-full min-h-full bg-[#fbfbfa] text-[#37352f]">
 
       {/* ── Top Bar Notion ── sticky */}
-      <div className="sticky top-0 z-10 px-8 pt-5 pb-3 flex items-center justify-between border-b border-[#e9e8e4] bg-white shadow-[0_1px_0_rgba(55,53,47,0.06)] flex-shrink-0">
+      <div className="sticky top-0 z-30 px-8 pt-5 pb-3 flex items-center justify-between border-b border-[#e9e8e4] bg-white shadow-[0_1px_0_rgba(55,53,47,0.06)] flex-shrink-0">
         <div className="flex items-center gap-2 text-[13px] text-[#787774]">
           <span className="cursor-default">Workspace</span>
           <span>/</span>
@@ -308,7 +308,7 @@ export default function Settings() {
       </div>
 
       {/* ── Onglets ── sticky juste en dessous */}
-      <div className="sticky top-[53px] z-10 px-8 border-b border-[#e9e8e4] bg-white flex items-center gap-2 overflow-x-auto">
+      <div className="sticky top-[53px] z-30 px-8 border-b border-[#e9e8e4] bg-white flex items-center gap-2 overflow-x-auto">
         {TABS.map(tab => (
           <button
             key={tab.key}
@@ -336,7 +336,7 @@ export default function Settings() {
             <div className="space-y-6 animate-in fade-in duration-200">
 
               {/* 1. Couverture Notion & En-tête de page */}
-              <div className="relative rounded-2xl overflow-visible border border-[#e9e8e4] bg-white shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
+              <div className="relative isolate rounded-2xl overflow-visible border border-[#e9e8e4] bg-white shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
 
                 {/* Bannière / Couverture */}
                 <div className="h-36 w-full rounded-t-2xl bg-gradient-to-br from-[#dde8f5] via-[#edf1f7] to-[#ede8f5] relative overflow-hidden">
@@ -360,7 +360,7 @@ export default function Settings() {
                     <div
                       onClick={() => setActiveTab('identity')}
                       title="Modifier le logo dans Identité visuelle"
-                      className="w-[72px] h-[72px] flex-shrink-0 rounded-2xl bg-white border-[3px] border-white shadow-lg ring-1 ring-black/8 flex items-center justify-center overflow-hidden cursor-pointer hover:scale-105 transition-transform z-10"
+                      className="relative z-[1] w-[72px] h-[72px] flex-shrink-0 rounded-2xl bg-white border-[3px] border-white shadow-lg ring-1 ring-black/8 flex items-center justify-center overflow-hidden cursor-pointer hover:scale-105 transition-transform"
                     >
                       {formData.logo_url ? (
                         <img src={formData.logo_url} alt="Logo" className="w-full h-full object-contain p-2" />
@@ -370,7 +370,7 @@ export default function Settings() {
                     </div>
 
                     {/* Titre & Slogan */}
-                    <div className="relative z-10 min-w-0 pb-1 pt-10 sm:pt-0">
+                    <div className="relative z-[1] min-w-0 pb-1 pt-10 sm:pt-0">
                       <h1 className="text-[22px] sm:text-[26px] font-bold text-[#37352f] tracking-tight leading-tight">
                         {formData.name || <span className="text-[#b5b3ad] font-medium italic">Nom de l'établissement</span>}
                       </h1>

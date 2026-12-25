@@ -2,7 +2,7 @@ import { jsPDF } from 'jspdf';
 // `?inline` : images embarquées en data-URI au build (WebView Tauri sans fetch).
 import stateAsset from '../assets/bulletin_state.png?inline';
 import type { ReceiptSchoolInfo } from './receiptPdf';
-import { addLogoImageSafe } from './schoolLogo';
+import { addLogoImageSafe, addWatermarkImageSafe } from './schoolLogo';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PDF « BULLETIN DU … TRIMESTRE » — A4 portrait natif.
@@ -139,8 +139,10 @@ const APPR_TEXT_BASELINE = 666.6;
 
 /** Trois encadrés de signature. */
 const SIG_BOXES = {
-  top: 688.8, bottom: 744.2,
-  titleBaseline: 701.2, placeholderBaseline: 736,
+  top: 688.8, bottom: 796,
+  titleBaseline: 701.2, placeholderBaseline: 788,
+  imageTop: 720, imageHeight: 46,
+  stampTop: 706, stampSize: 74,
   boxes: [
     { x0: 46.4, x1: 200.8 },
     { x0: 220.0, x1: 374.4 },
@@ -587,32 +589,74 @@ const drawAppreciation = (doc: jsPDF, bulletin: BulletinData): void => {
   doc.text(lines.slice(0, 2), APPR_BOX.x0 + 10.8, APPR_TEXT_BASELINE);
 };
 
+const formatHeadTitle = (raw?: string | null): string => {
+  const title = (raw ?? '').trim();
+  if (!title) return 'Le Directeur / Principal';
+  if (/^(le|la|l')\s*/i.test(title)) return title;
+  if (/^[aeiouyhàâéèêëîïôùûü]/i.test(title)) return `L'${title}`;
+  if (/^(directrice|proviseure|principale)$/i.test(title)) return `La ${title}`;
+  return `Le ${title}`;
+};
+
 const drawSignatures = (doc: jsPDF, bulletin: BulletinData, school: ReceiptSchoolInfo): void => {
-  const titles = ['Le Titulaire', 'Le Parent / Tuteur', 'Le Directeur / Principal'];
+  const headLabel = winAnsi(formatHeadTitle(school.head_title));
+  const headName = winAnsi((school.head_name ?? '').trim());
+  const titles = ['Le Titulaire', 'Le Parent / Tuteur', headLabel];
   const placeholders = [
-    bulletin.homeroomTeacher?.trim() || '—',
+    winAnsi(bulletin.homeroomTeacher?.trim() || '—'),
     'Signature & Date',
     '[ Cachet & Signature ]',
   ];
   SIG_BOXES.boxes.forEach((box, i) => {
+    const cx = (box.x0 + box.x1) / 2;
+    const innerW = box.x1 - box.x0 - 16;
+
     doc.setDrawColor(...BORDER);
     doc.setLineWidth(0.75);
     doc.setFillColor(255, 255, 255);
     doc.roundedRect(box.x0, SIG_BOXES.top, box.x1 - box.x0, SIG_BOXES.bottom - SIG_BOXES.top, 4, 4, 'FD');
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.49);
     doc.setTextColor(...SLATE);
-    centered(doc, titles[i], (box.x0 + box.x1) / 2, SIG_BOXES.titleBaseline);
+    fitSize(doc, titles[i], innerW, 8.49, 6.5);
+    centered(doc, truncate(doc, titles[i], innerW), cx, SIG_BOXES.titleBaseline);
+
+    if (i === 2) {
+      const hasStamp = Boolean(school.stamp_url);
+      const hasSig = Boolean(school.signature_url);
+      const stampX = box.x1 - SIG_BOXES.stampSize - 4;
+      if (hasStamp && hasSig) {
+        addWatermarkImageSafe(doc, school.stamp_url, stampX, SIG_BOXES.stampTop, SIG_BOXES.stampSize, SIG_BOXES.stampSize, 0.6);
+        addImageSafe(doc, school.signature_url, box.x0 + 8, SIG_BOXES.imageTop, box.x1 - box.x0 - 16, SIG_BOXES.imageHeight);
+      } else if (hasSig) {
+        addImageSafe(doc, school.signature_url, box.x0 + 8, SIG_BOXES.imageTop, box.x1 - box.x0 - 16, SIG_BOXES.imageHeight);
+      } else if (hasStamp) {
+        addImageSafe(doc, school.stamp_url, stampX, SIG_BOXES.stampTop, SIG_BOXES.stampSize, SIG_BOXES.stampSize);
+      } else {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.5);
+        doc.setTextColor(...MUTED);
+        centered(doc, placeholders[2], cx, headName ? SIG_BOXES.imageTop + 21 : SIG_BOXES.placeholderBaseline);
+      }
+
+      if (headName) {
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(...VALUE);
+        fitSize(doc, headName, innerW, 8, 6.25);
+        centered(doc, truncate(doc, headName, innerW), cx, SIG_BOXES.placeholderBaseline);
+      }
+      return;
+    }
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.99);
-    if (i === 2 && school.signature_url) {
-      // Cachet / signature numérique des réglages, dans la zone basse.
-      addImageSafe(doc, school.signature_url, box.x0 + 10, SIG_BOXES.top + 30, box.x1 - box.x0 - 20, 40);
+    if (i === 0 && bulletin.homeroomTeacher?.trim()) {
+      doc.setTextColor(...SLATE);
+      fitSize(doc, placeholders[i], innerW, 7.99, 6.25);
+      centered(doc, truncate(doc, placeholders[i], innerW), cx, SIG_BOXES.placeholderBaseline);
     } else {
+      doc.setFontSize(7.99);
       doc.setTextColor(...MUTED);
-      centered(doc, placeholders[i], (box.x0 + box.x1) / 2, SIG_BOXES.placeholderBaseline);
+      centered(doc, placeholders[i], cx, SIG_BOXES.placeholderBaseline);
     }
   });
 };

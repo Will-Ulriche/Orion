@@ -6,7 +6,8 @@ import {
   LayoutDashboard, Building2, KeyRound, MonitorSmartphone, WifiOff, ShieldCheck, BarChart2, FileSpreadsheet, Rocket,
   Sparkles, School
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { useNetwork } from '../hooks/useNetwork';
 import { hasAnyRole, normalizeRoles, ROUTE_ROLES } from '../lib/rbac';
@@ -277,6 +278,26 @@ function UserProfileMenu({
   const { signOut, session } = useAuth();
   const { status, currentVersion, openModal, checkForUpdates } = useUpdater();
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const [popupPos, setPopupPos] = useState<{ left: number; bottom: number } | null>(null);
+
+  useEffect(() => {
+    if (!open || !collapsed) {
+      setPopupPos(null);
+      return;
+    }
+    const updatePos = () => {
+      const rect = btnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setPopupPos({
+        left: rect.right + 12,
+        bottom: Math.max(12, window.innerHeight - rect.bottom),
+      });
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    return () => window.removeEventListener('resize', updatePos);
+  }, [open, collapsed]);
 
   const isOnline = useNetwork();
   // Session locale (compte « Admin » local) ≠ absence de réseau
@@ -288,24 +309,17 @@ function UserProfileMenu({
     await signOut();
   };
 
-  return (
-    <div className="relative">
-      {/* Popup menu — affiché au-dessus du bouton profil */}
-      {open && (
-        <>
-          {/* Overlay invisible pour fermer au clic extérieur */}
-          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
-
-          {/* Menu card */}
-          <div
-            className="absolute bottom-full left-3 right-3 mb-2 z-50 rounded-2xl overflow-hidden"
-            style={{
-              backgroundColor: '#1e1d27',
-              border: '1px solid rgba(255,255,255,0.07)',
-              boxShadow: '0 -8px 32px rgba(0,0,0,0.5)',
-              animation: 'slideUpFade 0.18s cubic-bezier(0.16,1,0.3,1)',
-            }}
-          >
+  const menuCard = (
+    <div
+      className={collapsed ? 'fixed z-50 w-60 rounded-2xl overflow-hidden' : 'absolute bottom-full left-3 right-3 mb-2 z-50 rounded-2xl overflow-hidden'}
+      style={{
+        ...(collapsed && popupPos ? { left: popupPos.left, bottom: popupPos.bottom } : {}),
+        backgroundColor: '#1e1d27',
+        border: '1px solid rgba(255,255,255,0.07)',
+        boxShadow: '0 -8px 32px rgba(0,0,0,0.5)',
+        animation: 'slideUpFade 0.18s cubic-bezier(0.16,1,0.3,1)',
+      }}
+    >
             {/* User info header */}
             <div className="px-4 py-3 border-b border-white/5">
               <div className="flex items-center gap-3">
@@ -418,11 +432,31 @@ function UserProfileMenu({
               </button>
             </div>
           </div>
-        </>
+  );
+
+  return (
+    <div className="relative">
+      {/* Popup menu — en portail à droite quand la sidebar est réduite, sinon au-dessus du profil */}
+      {open && (
+        collapsed && popupPos ? (
+          createPortal(
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+              {menuCard}
+            </>,
+            document.body,
+          )
+        ) : !collapsed ? (
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+            {menuCard}
+          </>
+        ) : null
       )}
 
       {/* Bouton profil cliquable */}
       <button
+        ref={btnRef}
         id="sidebar-profile-btn"
         onClick={() => setOpen((v) => !v)}
         className={`w-full flex items-center px-[var(--sb-gutter)] transition-all duration-300 group ${collapsed ? 'justify-center py-2' : 'py-[var(--sb-profile-py)]'}`}
