@@ -2,11 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useAuth } from '../contexts/AuthContext';
 import { useYear } from '../contexts/YearContext';
-import { buildReceiptHtml, buildReceiptFileName, type ReceiptSchoolInfo, type BuildReceiptOptions } from '../lib/receiptPdf';
+import { buildReceiptPdf, buildReceiptFileName, type ReceiptSchoolInfo, type BuildReceiptOptions } from '../lib/receiptPdf';
 import { saveFinanceReportPdf } from '../lib/financeReportPdf';
 import { nextPaint } from '../utils/ui';
 import {
-  AlertCircle, Banknote, CalendarClock, Check, ChevronDown,
+  AlertCircle, Banknote, CalendarClock, Check, ChevronDown, Eye,
   FileDown, List, Loader2, Lock, Pencil, Plus, Printer, Receipt, RefreshCw, Search, Trash2,
   TrendingUp, UserX, Users, Wallet, X,
 } from 'lucide-react';
@@ -146,7 +146,7 @@ export default function Finances() {
   const [printingId, setPrintingId] = useState<string | null>(null);
   const [exportingReport, setExportingReport] = useState(false);
   const [receiptPreview, setReceiptPreview] = useState<{
-    html: string;
+    blob: Blob;
     receiptNumber: string;
     studentName: string;
     fileName: string;
@@ -222,7 +222,7 @@ export default function Finances() {
             head_title: s?.head_title ?? 'Le Directeur',
             head_name: s?.head_name ?? '',
             slogan: s?.slogan ?? '',
-            currency: s?.currency ?? 'XOF',
+            currency: s?.currency || 'XOF',
           });
         })
         .catch(() => { /* devise par défaut */ });
@@ -490,15 +490,16 @@ export default function Finances() {
         printedBy: user?.email ?? 'Orion ERP',
       };
 
-      const html = buildReceiptHtml(opts);
+      const doc = buildReceiptPdf(opts);
+      const blob = doc.output('blob');
       const studentName = `${opts.student.last_name} ${opts.student.first_name}`.trim();
-      const baseName = buildReceiptFileName(opts).replace(/\.pdf$/i, '');
+      const fileName = buildReceiptFileName(opts);
 
       setReceiptPreview({
-        html,
+        blob,
         receiptNumber: p.receipt_number,
         studentName,
-        fileName: `${baseName}.html`,
+        fileName,
       });
     } catch (e) {
       setError(`Impossible de générer le reçu : ${String(e)}`);
@@ -1042,12 +1043,12 @@ export default function Finances() {
                                         <button
                                           onClick={() => handlePrintReceipt(p)}
                                           disabled={printingId === p.id}
-                                          title="Télécharger le reçu (PDF)"
-                                          className="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-slate-50 hover:bg-[#0e7490]/10 hover:text-[#0e7490] text-slate-400 transition-colors disabled:opacity-40"
+                                          title="Aperçu & téléchargement PDF"
+                                          className="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-slate-50 hover:bg-emerald-50 hover:text-emerald-600 text-slate-400 transition-colors disabled:opacity-40 cursor-pointer"
                                         >
                                           {printingId === p.id
                                             ? <Loader2 size={14} className="animate-spin" />
-                                            : <FileDown size={14} />}
+                                            : <Eye size={14} />}
                                         </button>
                                         {p.status === 'VALID' && (
                                           <button
@@ -1568,7 +1569,7 @@ export default function Finances() {
       {/* ═══════════ MODAL : APERÇU DU REÇU (FORMAT A5 PAYSAGE) ═══════════ */}
       {receiptPreview && (
         <ReceiptPreviewModal
-          html={receiptPreview.html}
+          blob={receiptPreview.blob}
           receiptNumber={receiptPreview.receiptNumber}
           studentName={receiptPreview.studentName}
           fileName={receiptPreview.fileName}
@@ -1580,22 +1581,19 @@ export default function Finances() {
 }
 
 function ReceiptPreviewModal({
-  html,
+  blob,
   receiptNumber,
   studentName,
   fileName,
   onClose,
 }: {
-  html: string;
+  blob: Blob;
   receiptNumber: string;
   studentName: string;
   fileName: string;
   onClose: () => void;
 }) {
-  const blobUrl = useMemo(() => {
-    const blob = new Blob([html], { type: 'text/html; charset=utf-8' });
-    return URL.createObjectURL(blob);
-  }, [html]);
+  const blobUrl = useMemo(() => URL.createObjectURL(blob), [blob]);
 
   useEffect(() => {
     return () => URL.revokeObjectURL(blobUrl);
@@ -1610,7 +1608,6 @@ function ReceiptPreviewModal({
   };
 
   const handleDownload = () => {
-    const blob = new Blob([html], { type: 'text/html; charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -1623,7 +1620,7 @@ function ReceiptPreviewModal({
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in" onClick={onClose}>
-      <div className="bg-white rounded-2xl w-full max-w-5xl h-[88vh] flex flex-col shadow-2xl overflow-hidden animate-scale-in" onClick={e => e.stopPropagation()}>
+      <div className="bg-white rounded-2xl w-full max-w-6xl h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-scale-in" onClick={e => e.stopPropagation()}>
         {/* En-tête */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 flex-shrink-0 bg-white">
           <div className="flex items-center gap-3">
@@ -1643,43 +1640,41 @@ function ReceiptPreviewModal({
           <div className="flex items-center gap-2">
             <button
               onClick={handlePrint}
-              className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all"
-              title="Imprimer ou enregistrer en PDF (format A5 Paysage)"
+              className="flex items-center gap-2 px-3.5 py-2 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer"
+              title="Imprimer (format A5 Paysage)"
             >
-              <Printer size={15} /> Imprimer / PDF (A5 Paysage)
+              <Printer size={15} /> Imprimer
             </button>
             <button
               onClick={handleDownload}
-              className="flex items-center gap-2 px-3.5 py-2 border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition-all"
-              title="Télécharger le fichier HTML autonome"
+              className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all cursor-pointer"
+              title="Télécharger le reçu en PDF (format A5 Paysage)"
             >
-              <FileDown size={15} /> Télécharger (HTML)
+              <FileDown size={15} /> Télécharger PDF
             </button>
             <button
               onClick={onClose}
-              className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center transition-colors ml-1"
+              className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center transition-colors ml-1 cursor-pointer"
             >
               <X size={18} />
             </button>
           </div>
         </div>
 
-        {/* Zone d'aperçu */}
-        <div className="flex-1 bg-slate-200 p-4 overflow-hidden flex items-center justify-center">
-          <div className="w-full h-full rounded-xl overflow-hidden shadow-inner bg-white">
-            <iframe
-              id="receipt-print-frame"
-              src={blobUrl}
-              className="w-full h-full border-0"
-              title={`Reçu ${receiptNumber}`}
-            />
-          </div>
+        {/* Zone d'aperçu PDF natif */}
+        <div className="flex-1 min-h-0 bg-[#dde3ea] overflow-hidden">
+          <iframe
+            id="receipt-print-frame"
+            src={blobUrl}
+            className="w-full h-full border-0 block"
+            title={`Reçu ${receiptNumber}`}
+          />
         </div>
 
         {/* Pied */}
         <div className="px-6 py-2.5 border-t border-slate-100 bg-slate-50 flex items-center justify-between text-[11px] text-slate-500 flex-shrink-0">
-          <span>Format A5 Paysage avec ligne de découpe ✂ · Les cases et textes sont éditables</span>
-          <span>Cliquez sur <strong>Imprimer / PDF</strong> pour imprimer directement ou enregistrer en PDF</span>
+          <span>Aperçu PDF exact · Format A5 Paysage (210 × 148 mm) avec ligne de découpe</span>
+          <span>Cliquez sur <strong>Télécharger PDF</strong> pour enregistrer ce document</span>
         </div>
       </div>
     </div>

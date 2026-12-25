@@ -4,6 +4,7 @@ import { useUpdater } from '../contexts/UpdateContext';
 export default function UpdateNotificationToast() {
   const {
     showBanner,
+    isModalOpen,
     dismissBanner,
     currentVersion,
     updateInfo,
@@ -11,7 +12,7 @@ export default function UpdateNotificationToast() {
     downloadAndInstall,
   } = useUpdater();
 
-  if (!showBanner || !updateInfo) return null;
+  if (!showBanner || !updateInfo || isModalOpen) return null;
 
   return (
     <div

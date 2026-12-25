@@ -48,7 +48,7 @@ jobs:
             Mise à jour Orion v__VERSION__.
 
             L'application détecte automatiquement cette version depuis
-            l'espace Direction/Super Admin (Paramètres → Mises à jour).
+            l'espace Direction (Paramètres → Mises à jour).
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true

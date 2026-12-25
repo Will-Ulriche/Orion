@@ -1,5 +1,4 @@
-import { jsPDF, GState } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { jsPDF } from 'jspdf';
 
 export interface ReceiptSchoolInfo {
   name: string;
@@ -50,16 +49,21 @@ export interface ReceiptTotals {
   status: string;
 }
 
+const GREEN: [number, number, number] = [43, 182, 115];
+const GREEN_LIGHT: [number, number, number] = [230, 248, 238];
+const GREEN_SOFT: [number, number, number] = [244, 251, 247];
+const GREEN_BORDER: [number, number, number] = [183, 228, 199];
+const GREEN_DARK: [number, number, number] = [21, 128, 61];
+const RED_STAMP: [number, number, number] = [185, 28, 28];
+const RED_FILL: [number, number, number] = [254, 226, 226];
 const INK: [number, number, number] = [30, 41, 59];
-const MUTED: [number, number, number] = [100, 116, 139];
-const LINE: [number, number, number] = [203, 213, 225];
-const BRAND: [number, number, number] = [14, 116, 144];
-const BRAND_LIGHT: [number, number, number] = [36, 200, 219];
+const TEXT: [number, number, number] = [51, 51, 51];
+const MUTED: [number, number, number] = [85, 85, 85];
+const DOT_LINE: [number, number, number] = [170, 170, 170];
 
 const PAGE_W = 210;   // A5 paysage : largeur 210 mm
 const PAGE_H = 148;   // A5 paysage : hauteur 148 mm
-const MARGIN = 10;
-const CONTENT_W = PAGE_W - MARGIN * 2; // 190 mm
+const SPLIT_X = 79;   // Volet gauche (Copie bureau) : 79 mm · Volet droit (Client) : 131 mm
 
 const UNITS = [
   'zéro', 'un', 'deux', 'trois', 'quatre', 'cinq', 'six', 'sept', 'huit', 'neuf',
@@ -156,56 +160,172 @@ export function formatMoney(cents: number, currency: string): string {
     minimumFractionDigits: 0,
     maximumFractionDigits: currency === 'XOF' ? 0 : 2,
   });
-  return `${value} ${currency}`;
+  const unit = currency === 'XOF' ? 'F CFA' : currency;
+  return `${value} ${unit}`;
 }
 
-function stamp(doc: jsPDF, text: string, x: number, y: number, w: number, h: number) {
-  doc.setDrawColor(...BRAND);
-  doc.setLineWidth(0.5);
-  doc.roundedRect(x, y, w, h, 1.5, 1.5);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(...BRAND);
-  doc.text(text, x + w / 2, y + h / 2 + 1.1, { align: 'center' });
+/** Normalise les espaces fines (fr-FR) et caractères typographiques pour jsPDF (WinAnsi). */
+function pdfText(s: string): string {
+  return (s || '')
+    .replace(/[\u00A0\u202F]/g, ' ')
+    .replace(/[\u2018\u2019\u201A]/g, "'")
+    .replace(/[\u201C\u201D\u201E]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2022/g, '-')
+    .replace(/\u2026/g, '...');
 }
 
-function dataUriFormat(uri: string): 'JPEG' | 'PNG' | 'WEBP' | undefined {
-  if (uri.startsWith('data:image/jpeg') || uri.startsWith('data:image/jpg')) return 'JPEG';
-  if (uri.startsWith('data:image/png')) return 'PNG';
-  if (uri.startsWith('data:image/webp')) return 'WEBP';
-  return undefined;
-}
-
-function addImageSafe(
-  doc: jsPDF, uri: string, x: number, y: number, w: number, h: number, opacity = 1,
-): boolean {
-  try {
-    if (opacity < 1) doc.setGState(new GState({ opacity }));
-    doc.addImage(uri, dataUriFormat(uri) as never, x, y, w, h, undefined, 'FAST');
-    if (opacity < 1) doc.setGState(new GState({ opacity: 1 }));
-    return true;
-  } catch {
-    if (opacity < 1) {
-      try { doc.setGState(new GState({ opacity: 1 })); } catch { /* ignoré */ }
-    }
-    return false;
-  }
-}
-
-function labelValue(
-  doc: jsPDF, label: string, value: string,
-  x: number, y: number, w: number,
+function drawPillMeta(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  totalW: number,
+  label: string,
+  value: string,
+  pillW: number,
+  h = 5.6,
+  fontSize = 6.8,
 ) {
+  const safeVal = pdfText(value);
+  // Champ vert clair (à droite, chevauche légèrement la pilule)
+  doc.setFillColor(...GREEN_LIGHT);
+  doc.roundedRect(x + pillW - 3, y, totalW - pillW + 3, h, h / 2, h / 2, 'F');
+  // Pilule verte (label)
+  doc.setFillColor(...GREEN);
+  doc.roundedRect(x, y, pillW, h, h / 2, h / 2, 'F');
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
-  doc.setTextColor(...MUTED);
-  doc.text(label.toUpperCase(), x, y);
+  doc.setFontSize(fontSize);
+  doc.setTextColor(255, 255, 255);
+  doc.text(pdfText(label), x + pillW / 2, y + h / 2 + fontSize * 0.125, { align: 'center' });
+  // Valeur ajustée pour tenir sur une seule ligne
+  const maxValW = totalW - pillW - 2.8;
+  let s = fontSize;
+  doc.setFontSize(s);
+  while (s > 5.0 && doc.getTextWidth(safeVal) > maxValW) {
+    s -= 0.25;
+    doc.setFontSize(s);
+  }
+  doc.setTextColor(17, 17, 17);
+  doc.text(safeVal, x + pillW + 1.5, y + h / 2 + s * 0.125);
+}
+
+function drawDottedRow(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  w: number,
+  label: string,
+  value: string,
+  fontSize = 8,
+  maxLines = 1,
+): number {
   doc.setFont('helvetica', 'normal');
+  doc.setFontSize(fontSize);
+  doc.setTextColor(...TEXT);
+  const safeLabel = pdfText(label);
+  doc.text(safeLabel, x, y);
+  const labelW = doc.getTextWidth(safeLabel) + 2;
+  const lineX = x + labelW;
+  const lineW = Math.max(10, w - labelW);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(17, 17, 17);
+  const safeValue = pdfText(value);
+  const wrapped = (doc.splitTextToSize(safeValue, lineW - 2) as string[]).slice(0, maxLines);
+  const lineH = fontSize * 0.48;
+
+  doc.setDrawColor(...DOT_LINE);
+  doc.setLineWidth(0.25);
+  doc.setLineDashPattern([0.5, 0.7], 0);
+  if (wrapped.length === 0) {
+    doc.line(lineX, y + 0.9, x + w, y + 0.9);
+    doc.setLineDashPattern([], 0);
+    return y + lineH;
+  }
+  wrapped.forEach((line, idx) => {
+    const ly = y + idx * lineH;
+    doc.text(line, lineX + 1.2, ly);
+    doc.line(lineX, ly + 0.9, x + w, ly + 0.9);
+  });
+  doc.setLineDashPattern([], 0);
+  return y + (wrapped.length - 1) * lineH;
+}
+
+function drawCheckbox(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  size: number,
+  checked: boolean,
+  label: string,
+  fontSize = 6.2,
+): number {
+  doc.setDrawColor(102, 102, 102);
+  doc.setLineWidth(0.25);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(x, y - size + 0.6, size, size, 'FD');
+  if (checked) {
+    doc.setDrawColor(...GREEN);
+    doc.setLineWidth(0.5);
+    doc.line(x + size * 0.18, y - size * 0.42 + 0.6, x + size * 0.42, y - size * 0.16 + 0.6);
+    doc.line(x + size * 0.42, y - size * 0.16 + 0.6, x + size * 0.85, y - size * 0.8 + 0.6);
+  }
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(fontSize);
+  doc.setTextColor(...TEXT);
+  const safeLabel = pdfText(label);
+  doc.text(safeLabel, x + size + 1.2, y);
+  return size + 1.2 + doc.getTextWidth(safeLabel);
+}
+
+function drawRotatedStamp(
+  doc: jsPDF,
+  cx: number,
+  cy: number,
+  w: number,
+  h: number,
+  angleDeg: number,
+  label: string,
+  color: [number, number, number],
+  fillColor?: [number, number, number],
+) {
+  const rad = (-angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rot = (dx: number, dy: number): [number, number] => [
+    cx + dx * cos - dy * sin,
+    cy + dx * sin + dy * cos,
+  ];
+  const drawRect = (rw: number, rh: number, lw: number, fill: boolean) => {
+    const p1 = rot(-rw / 2, -rh / 2);
+    const p2 = rot(rw / 2, -rh / 2);
+    const p3 = rot(rw / 2, rh / 2);
+    const p4 = rot(-rw / 2, rh / 2);
+    doc.setDrawColor(...color);
+    doc.setLineWidth(lw);
+    if (fill && fillColor) doc.setFillColor(...fillColor);
+    doc.lines(
+      [
+        [p2[0] - p1[0], p2[1] - p1[1]],
+        [p3[0] - p2[0], p3[1] - p2[1]],
+        [p4[0] - p3[0], p4[1] - p3[1]],
+      ],
+      p1[0],
+      p1[1],
+      [1, 1],
+      fill ? 'FD' : 'S',
+      true,
+    );
+  };
+  drawRect(w, h, 0.65, Boolean(fillColor));
+  drawRect(w - 2.2, h - 2.2, 0.25, false);
+
+  doc.setFont('helvetica', 'bold');
   doc.setFontSize(10.5);
-  doc.setTextColor(...INK);
-  const lines = doc.splitTextToSize(value || '—', w) as string[];
-  doc.text(lines.slice(0, 2), x, y + 4.4);
-  return y + 4.4 + Math.min(lines.length, 2) * 4.4;
+  doc.setTextColor(...color);
+  // Centrage approximatif de la ligne de base après rotation
+  const [tx, ty] = rot(0, 1.3);
+  doc.text(pdfText(label), tx, ty, { align: 'center', angle: angleDeg });
 }
 
 export interface BuildReceiptOptions {
@@ -218,262 +338,273 @@ export interface BuildReceiptOptions {
 }
 
 export function buildReceiptPdf(opts: BuildReceiptOptions): jsPDF {
-  const { school, student, payment, totals, academicYearName, printedBy } = opts;
+  const { school, student, payment, totals, academicYearName } = opts;
   const currency = school.currency || 'XOF';
   const cancelled = payment.status === 'CANCELLED';
 
+  const amountFormatted = formatMoney(payment.amount, currency);
+  const amountWords = amountToFrenchWords(payment.amount, currency);
+  const totalDueFormatted = formatMoney(totals?.total_due ?? 0, currency);
+  const totalPaidFormatted = formatMoney(totals?.total_paid ?? 0, currency);
+  const remainingValue = Math.max(0, totals?.remaining_balance ?? 0);
+  const remainingFormatted = formatMoney(remainingValue, currency);
+  const isSettled = (totals?.total_due ?? 0) > 0 && remainingValue <= 0 && !cancelled;
+  const dateFormatted = formatDate(payment.payment_date);
+
+  const studentFullName = `${student.last_name || ''} ${student.first_name || ''}`.trim();
+  const studentAddress = (student as { address?: string }).address || school.address || school.city || school.country || '—';
+  const className = student.class_name || 'Sans classe';
+  const schoolName = pdfText(school.name || 'ÉTABLISSEMENT SCOLAIRE');
+  const schoolAddress = pdfText(school.address || school.city || '—');
+  const schoolPhone = pdfText(school.phone || '—');
+  const schoolEmail = pdfText(school.email || '—');
+  const receiptNumber = payment.receipt_number || 'N/A';
+
+  let feeTitle = payment.fee_name || payment.fee_type_label || 'Frais de scolarité';
+  if (payment.reference) feeTitle += ` · Réf: ${payment.reference}`;
+  if (academicYearName && academicYearName !== '—') feeTitle += ` (${academicYearName})`;
+
+  const method = (payment.payment_method || '').toUpperCase();
+  const isEspeces = method.includes('ESPECE');
+  const isCheque = method.includes('CHEQUE');
+  const isMobile = method.includes('MOBILE');
+  const isVirement = method.includes('VIREMENT') || method.includes('CARTE') || (!isEspeces && !isCheque && !isMobile);
+
   const doc = new jsPDF({ unit: 'mm', format: 'a5', orientation: 'landscape' });
   doc.setProperties({
-    title: `Reçu ${payment.receipt_number}`,
-    subject: `Paiement de ${student.last_name} ${student.first_name}`,
+    title: `Reçu ${receiptNumber}`,
+    subject: `Paiement de ${studentFullName}`,
   });
 
-  // ── Bandeau d'en-tête ────────────────────────────────────────
-  const headerH = 18;
-  doc.setFillColor(...BRAND);
-  doc.rect(0, 0, PAGE_W, headerH, 'F');
-  doc.setFillColor(...BRAND_LIGHT);
-  doc.rect(0, headerH - 1.2, PAGE_W, 1.2, 'F');
+  // Fond blanc exact A5 Paysage (210 × 148 mm)
+  doc.setFillColor(255, 255, 255);
+  doc.rect(0, 0, PAGE_W, PAGE_H, 'F');
 
-  let textLeft = MARGIN;
-  if (school.logo_url && addImageSafe(doc, school.logo_url, MARGIN, 2, 14, 14)) {
-    textLeft = MARGIN + 19;
-  }
+  // Ligne de découpe pointillée (79 mm / 131 mm)
+  doc.setDrawColor(153, 153, 153);
+  doc.setLineWidth(0.3);
+  doc.setLineDashPattern([1.5, 1.5], 0);
+  doc.line(SPLIT_X, 0, SPLIT_X, PAGE_H);
+  doc.setLineDashPattern([], 0);
 
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(12);
-  doc.setTextColor(255, 255, 255);
-  doc.text(doc.splitTextToSize(school.name || 'Établissement', PAGE_W - textLeft - MARGIN - 50) as string[], textLeft, 6.5);
-
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(6.5);
-  doc.setTextColor(219, 234, 254);
-  const sub: string[] = [];
-  if (school.ministry_name) sub.push(...school.ministry_name.split('\n'));
-  const loc = [school.address, school.city, school.country].filter(Boolean).join(', ');
-  if (loc) sub.push(loc);
-  if (school.phone || school.email) sub.push([school.phone, school.email].filter(Boolean).join(' · '));
-  doc.text(sub, textLeft, 10.5);
+  // ═══════════════════ VOLET GAUCHE : COPIE BUREAU (79 mm) ═══════════════════
+  const ox = 5.5;
+  const ow = SPLIT_X - 10; // 69 mm
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
-  doc.setTextColor(255, 255, 255);
-  doc.text('REÇU DE PAIEMENT', PAGE_W - MARGIN, 6.5, { align: 'right' });
-  doc.setFont('courier', 'bold');
-  doc.setFontSize(9);
-  doc.text(payment.receipt_number, PAGE_W - MARGIN, 10.5, { align: 'right' });
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.5);
-  doc.setTextColor(219, 234, 254);
-  doc.text(`Année scolaire ${academicYearName}`, PAGE_W - MARGIN, 14.5, { align: 'right' });
-
-  let y = headerH + 4;
-
-  // ── Bandeau d'annulation ─────────────────────────────────────
-  if (cancelled) {
-    doc.setFillColor(254, 242, 242);
-    doc.setDrawColor(220, 38, 38);
-    doc.setLineWidth(0.4);
-    doc.roundedRect(MARGIN, y, CONTENT_W, 10, 1.5, 1.5, 'FD');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.setTextColor(185, 28, 28);
-    doc.text('REÇU ANNULÉ', MARGIN + 4, y + 4);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.text(
-      doc.splitTextToSize(`Motif : ${payment.cancel_reason || 'non précisé'}`, CONTENT_W - 8) as string[],
-      MARGIN + 4, y + 7.5,
-    );
-    y += 14;
-  }
-
-  // ── Bloc identité élève / paiement ────────────────────────────
-  const colW = (CONTENT_W - 8) / 2;
-  labelValue(doc, 'Élève', `${student.last_name} ${student.first_name}`, MARGIN, y, colW);
-  const rightX = MARGIN + colW + 8;
-  const rightValues: [string, string][] = [
-    ['Date du paiement', formatDate(payment.payment_date)],
-    ['Mode de paiement', payment.payment_method],
-  ];
-  let ry = y;
-  for (const [label, value] of rightValues) {
-    ry = labelValue(doc, label, value, rightX, ry, colW);
-    ry += 4;
-  }
-
-  y = Math.max(y + 11, ry) + 2;
-
-  const secondRow: [string, string, number][] = [
-    ['Classe', student.class_name || '—', MARGIN],
-    ['Matricule', student.matricule || '—', MARGIN + colW / 2 + 4],
-    ['Référence', payment.reference || '—', rightX],
-  ];
-  for (const [label, value, x] of secondRow) {
-    labelValue(doc, label, value, x, y, colW / 2);
-  }
-  y += 11;
-
-  // ── Détail du règlement ──────────────────────────────────────
-  autoTable(doc, {
-    startY: y,
-    margin: { left: MARGIN, right: MARGIN },
-    head: [['Désignation', 'Date', 'Mode', 'Montant', 'Référence']],
-    body: [[
-      payment.fee_name || 'Acompte / paiement libre',
-      formatDate(payment.payment_date),
-      payment.payment_method,
-      formatMoney(payment.amount, currency),
-      payment.reference || '—',
-    ]],
-    theme: 'grid',
-    styles: {
-      font: 'helvetica',
-      fontSize: 7.5,
-      cellPadding: 1.6,
-      lineColor: LINE,
-      lineWidth: 0.2,
-      textColor: INK,
-      overflow: 'linebreak',
-    },
-    headStyles: { fillColor: BRAND, textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 7 },
-    // La somme des largeurs doit égaler CONTENT_W (190 mm en A5 paysage).
-    columnStyles: {
-      0: { cellWidth: 55, fontStyle: 'bold' },
-      1: { cellWidth: 30 },
-      2: { cellWidth: 32 },
-      3: { cellWidth: 35, halign: 'right' },
-      4: { cellWidth: 38, halign: 'right', fontStyle: 'bold', textColor: BRAND },
-    },
-  });
-
-  y = (doc as jsPDF & { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
-
-  // ── Montant en lettres ───────────────────────────────────────
-  const wordsLines = doc.splitTextToSize(
-    `${amountToFrenchWords(payment.amount, currency)}.`, CONTENT_W - 8,
-  ) as string[];
-  const wordsH = Math.max(12, 8 + wordsLines.length * 4);
-  doc.setFillColor(248, 250, 252);
-  doc.setDrawColor(...LINE);
-  doc.setLineWidth(0.2);
-  doc.roundedRect(MARGIN, y, CONTENT_W, wordsH, 1.5, 1.5, 'FD');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7);
-  doc.setTextColor(...MUTED);
-  doc.text('MONTANT EN LETTRES', MARGIN + 4, y + 4);
-  doc.setFont('helvetica', 'italic');
   doc.setFontSize(9);
   doc.setTextColor(...INK);
-  doc.text(wordsLines, MARGIN + 4, y + 8);
-  y += wordsH + 5;
+  const oNameLines = doc.splitTextToSize(schoolName, ow - 18) as string[];
+  doc.text(oNameLines.slice(0, 2), ox, 9.5);
 
-  // ── Situation + totaux (côte à côte) ─────────────────────────
-  const boxW = 80;
-  const boxX = PAGE_W - MARGIN - boxW;
-  const rows: [string, string][] = [
-    ['Montant du présent reçu', formatMoney(payment.amount, currency)],
-    ['Total dû pour l\'année', formatMoney(totals.total_due, currency)],
-    ['Total versé à ce jour', formatMoney(totals.total_paid, currency)],
-    ['Reliquat restant', formatMoney(totals.remaining_balance, currency)],
-  ];
+  doc.setFontSize(13);
+  doc.setTextColor(...GREEN);
+  doc.text('REÇU', ox + ow, 10, { align: 'right' });
 
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.4);
+  doc.setTextColor(...MUTED);
+  const oInfoY = 9.5 + Math.min(oNameLines.length, 2) * 3.6 + 1;
+  doc.text(doc.splitTextToSize(`Adresse : ${schoolAddress}`, ow) as string[], ox, oInfoY);
+  doc.text(doc.splitTextToSize(`E-mail : ${schoolEmail}`, ow) as string[], ox, oInfoY + 3.1);
+  doc.text(doc.splitTextToSize(`Téléphone : ${schoolPhone}`, ow) as string[], ox, oInfoY + 6.2);
+
+  drawPillMeta(doc, ox, 27, ow, 'N° de reçu', receiptNumber, 17.5, 5.5, 6.4);
+  drawPillMeta(doc, ox, 34, ow, 'Date', dateFormatted, 13, 5.5, 6.4);
+
+  // Cadre vert Copie bureau
+  const oBoxY = 47;
+  const oBoxH = 95;
+  doc.setDrawColor(...GREEN);
+  doc.setLineWidth(0.5);
+  doc.roundedRect(ox, oBoxY, ow, oBoxH, 3.2, 3.2, 'S');
+
+  // Étiquette « Copie bureau »
+  const oTagW = 34;
+  const oTagH = 6.8;
+  doc.setFillColor(...GREEN);
+  doc.roundedRect(ox + (ow - oTagW) / 2, oBoxY - oTagH / 2, oTagW, oTagH, oTagH / 2, oTagH / 2, 'F');
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
-  doc.setTextColor(...INK);
-  doc.text('SITUATION DE L\'ÉLÈVE', MARGIN, y + 4);
+  doc.setFontSize(8.8);
+  doc.setTextColor(255, 255, 255);
+  doc.text('Copie bureau', ox + ow / 2, oBoxY + 1.1, { align: 'center' });
 
-  const statusText = totals.status === 'SOLDE' ? 'COMPTE À JOUR'
-    : totals.status === 'PARTIEL' ? 'PAIEMENT PARTIEL' : 'IMPAYÉ';
-  stamp(doc, statusText, MARGIN, y + 6.5, 42, 8);
+  const oInnerX = ox + 3.5;
+  const oInnerW = ow - 7;
+  let oy = oBoxY + 11;
+  oy = drawDottedRow(doc, oInnerX, oy, oInnerW, 'Nom', studentFullName, 7.6, 1) + 8;
+  oy = drawDottedRow(doc, oInnerX, oy, oInnerW, 'Adresse', studentAddress, 7.6, 1) + 8;
+  oy = drawDottedRow(doc, oInnerX, oy, oInnerW, 'Montant', amountFormatted, 7.6, 1) + 8;
+  oy = drawDottedRow(doc, oInnerX, oy, oInnerW, 'En lettres', amountWords, 7.6, 2) + 8;
+  drawDottedRow(doc, oInnerX, oy, oInnerW, 'Au titre de', feeTitle, 7.6, 2);
+
+  // Cases à cocher en grille 2×2
+  const oCbY1 = oBoxY + oBoxH - 21;
+  const oCbY2 = oBoxY + oBoxH - 16;
+  drawCheckbox(doc, oInnerX, oCbY1, 2.6, isEspeces, 'ESPÈCES', 5.8);
+  drawCheckbox(doc, oInnerX + oInnerW / 2, oCbY1, 2.6, isCheque, 'CHÈQUE', 5.8);
+  drawCheckbox(doc, oInnerX, oCbY2, 2.6, isMobile, 'MOBILE MONEY', 5.8);
+  drawCheckbox(doc, oInnerX + oInnerW / 2, oCbY2, 2.6, isVirement, 'VIREMENT / CARTE', 5.8);
+
+  // Signature autorisée
+  const oSigW = 33;
+  const oSigX = oInnerX + oInnerW - oSigW;
+  const oSigY = oBoxY + oBoxH - 6.5;
+  doc.setDrawColor(120, 120, 120);
+  doc.setLineWidth(0.25);
+  doc.line(oSigX, oSigY, oSigX + oSigW, oSigY);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.5);
-  doc.setTextColor(...MUTED);
-  doc.text(doc.splitTextToSize('Situation arrêtée à la date d\'édition du reçu.', 48) as string[], MARGIN, y + 16);
+  doc.setTextColor(...TEXT);
+  doc.text('Signature autorisée', oSigX + oSigW / 2, oSigY + 3.2, { align: 'center' });
 
-  doc.setDrawColor(...LINE);
-  doc.setFillColor(248, 250, 252);
-  doc.setLineWidth(0.2);
-  doc.roundedRect(boxX, y, boxW, 8 + rows.length * 6.5, 1.5, 1.5, 'FD');
+  // ═══════════════════ VOLET DROIT : REÇU CLIENT (131 mm) ═══════════════════
+  const cx = SPLIT_X + 5.5;
+  const cw = PAGE_W - SPLIT_X - 11; // 120 mm
 
-  let ty = y + 6;
-  rows.forEach(([label, value], i) => {
-    const isMain = i === 0;
-    doc.setFont('helvetica', isMain ? 'bold' : 'normal');
-    doc.setFontSize(isMain ? 8 : 7);
-    doc.setTextColor(...(isMain ? BRAND : MUTED));
-    doc.text(label, boxX + 4, ty);
-    doc.setTextColor(...(isMain ? BRAND : INK));
-    doc.setFont('helvetica', 'bold');
-    doc.text(value, boxX + boxW - 4, ty, { align: 'right' });
-    ty += 6.5;
-  });
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.setTextColor(...GREEN);
+  doc.text('REÇU', cx, 11.2);
 
-  y += 8 + rows.length * 6.5 + 8;
+  drawPillMeta(doc, cx + 21, 6.8, 56, 'N° de reçu', receiptNumber, 18.5, 5.8, 6.7);
+  drawPillMeta(doc, cx + 80, 6.8, 40, 'Date', dateFormatted, 13.5, 5.8, 6.7);
 
-  // ── Observations (borné à 3 lignes) ──────────────────────────
-  if (payment.notes) {
-    const allLines = doc.splitTextToSize(payment.notes, CONTENT_W) as string[];
-    const notesLines = allLines.length > 3
-      ? [...allLines.slice(0, 3).slice(0, -1), `${allLines[2].slice(0, -1)}…`]
-      : allLines;
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7);
-    doc.setTextColor(...MUTED);
-    doc.text('OBSERVATIONS', MARGIN, y);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.setTextColor(...INK);
-    doc.text(notesLines, MARGIN, y + 4);
-    y += 5 + notesLines.length * 3.8;
+  // Nom de l'établissement (centré) + encadré Montant en chiffres
+  const amtW = 45;
+  const amtH = 13.5;
+  const amtX = cx + cw - amtW;
+  const amtY = 17;
+
+  doc.setFont('helvetica', 'bold');
+  let nameSize = 12.5;
+  doc.setFontSize(nameSize);
+  const maxNameW = cw - amtW - 6;
+  while (nameSize > 8 && doc.getTextWidth(schoolName) > maxNameW) {
+    nameSize -= 0.4;
+    doc.setFontSize(nameSize);
   }
+  doc.setTextColor(...INK);
+  doc.text(schoolName, cx + maxNameW / 2, amtY + amtH / 2 + 1.5, { align: 'center' });
 
-  // ── Signatures ───────────────────────────────────────────────
-  // Forcée dans la bande basse de la page A5 paysage pour rester visible.
-  const sigY = Math.min(Math.max(y, PAGE_H - 42), PAGE_H - 30);
-  const sigW = (CONTENT_W - 12) / 3;
-  const sigLabels = ["L'élève / le tuteur", 'Le Comptable', school.head_title || 'Le Directeur'];
-  sigLabels.forEach((label, i) => {
-    const x = MARGIN + i * (sigW + 6);
-    if (i === 2 && school.signature_url) {
-      addImageSafe(doc, school.signature_url, x + sigW / 2 - 14, sigY - 1, 26, 10);
+  doc.setDrawColor(...GREEN);
+  doc.setLineWidth(0.5);
+  doc.roundedRect(amtX, amtY, amtW, amtH, 2.2, 2.2, 'S');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.4);
+  doc.setTextColor(...GREEN);
+  doc.text('Montant en chiffres', amtX + 2.8, amtY + 4.4);
+  doc.setFontSize(10.5);
+  doc.setTextColor(17, 17, 17);
+  const amtText = pdfText(amountFormatted);
+  let amtFont = 10.5;
+  while (amtFont > 7 && doc.getTextWidth(amtText) > amtW - 5.6) {
+    amtFont -= 0.3;
+    doc.setFontSize(amtFont);
+  }
+  doc.text(amtText, amtX + 2.8, amtY + 10.4);
+
+  // Cadre vert Reçu de paiement
+  const cBoxY = 39;
+  const cBoxH = 97;
+  doc.setDrawColor(...GREEN);
+  doc.setLineWidth(0.5);
+  doc.roundedRect(cx, cBoxY, cw, cBoxH, 3.5, 3.5, 'S');
+
+  // Étiquette « Reçu de paiement »
+  const cTagW = 48;
+  const cTagH = 7.6;
+  doc.setFillColor(...GREEN);
+  doc.roundedRect(cx + (cw - cTagW) / 2, cBoxY - cTagH / 2, cTagW, cTagH, cTagH / 2, cTagH / 2, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(255, 255, 255);
+  doc.text('Reçu de paiement', cx + cw / 2, cBoxY + 1.2, { align: 'center' });
+
+  const cInnerX = cx + 4.5;
+  const cInnerW = cw - 9;
+  let cy = cBoxY + 13;
+  cy = drawDottedRow(doc, cInnerX, cy, cInnerW, 'Nom', studentFullName, 8.6, 1) + 9;
+  cy = drawDottedRow(doc, cInnerX, cy, cInnerW, 'Adresse', studentAddress, 8.6, 1) + 9;
+
+  // Ligne Classe | Au titre de
+  const splitW1 = cInnerW * 0.42;
+  const splitW2 = cInnerW - splitW1 - 5;
+  const cyA = drawDottedRow(doc, cInnerX, cy, splitW1, 'Classe', className, 8.6, 1);
+  const cyB = drawDottedRow(doc, cInnerX + splitW1 + 5, cy, splitW2, 'Au titre de', feeTitle, 8.6, 1);
+  cy = Math.max(cyA, cyB) + 9;
+
+  cy = drawDottedRow(doc, cInnerX, cy, cInnerW, 'En lettres', amountWords, 8.6, 2) + 7;
+
+  // Bandeau récapitulatif 3 colonnes : Total à payer | Déjà payé | Reste à payer
+  const sumH = 13;
+  doc.setFillColor(...GREEN_SOFT);
+  doc.setDrawColor(...GREEN_BORDER);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(cInnerX, cy, cInnerW, sumH, 2, 2, 'FD');
+
+  const sumColW = cInnerW / 3;
+  const sumItems: { label: string; value: string; color: [number, number, number] }[] = [
+    { label: 'TOTAL À PAYER', value: totalDueFormatted, color: INK },
+    { label: 'DÉJÀ PAYÉ', value: totalPaidFormatted, color: GREEN_DARK },
+    { label: 'RESTE À PAYER', value: remainingFormatted, color: remainingValue > 0 ? RED_STAMP : GREEN_DARK },
+  ];
+  sumItems.forEach((item, i) => {
+    const sx = cInnerX + i * sumColW;
+    if (i > 0) {
+      doc.setDrawColor(205, 232, 215);
+      doc.setLineWidth(0.25);
+      doc.line(sx, cy + 2.2, sx, cy + sumH - 2.2);
     }
-    doc.setDrawColor(...LINE);
-    doc.setLineWidth(0.3);
-    doc.line(x, sigY + 11, x + sigW, sigY + 11);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6);
     doc.setTextColor(...MUTED);
-    const caption = i === 2 && school.head_name ? `${label}\n${school.head_name}` : label;
-    doc.text(doc.splitTextToSize(caption, sigW) as string[], x + sigW / 2, sigY + 14.5, { align: 'center' });
+    doc.text(item.label, sx + 3, cy + 4.8);
+    doc.setFontSize(8.5);
+    doc.setTextColor(...item.color);
+    const valStr = pdfText(item.value);
+    let vf = 8.5;
+    while (vf > 6 && doc.getTextWidth(valStr) > sumColW - 5.5) {
+      vf -= 0.25;
+      doc.setFontSize(vf);
+    }
+    doc.text(valStr, sx + 3, cy + 10.2);
   });
 
-  // ── Cachet officiel ──────────────────────────────────────────
-  if (school.stamp_url) {
-    addImageSafe(doc, school.stamp_url, PAGE_W - MARGIN - 26, sigY - 2, 24, 24, 0.35);
+  // Cases à cocher + Signature autorisée en bas du cadre
+  const cCbY = cBoxY + cBoxH - 6.2;
+  let cbx = cInnerX;
+  cbx += drawCheckbox(doc, cbx, cCbY, 2.7, isEspeces, 'ESPÈCES', 6.1) + 2.6;
+  cbx += drawCheckbox(doc, cbx, cCbY, 2.7, isCheque, 'CHÈQUE', 6.1) + 2.6;
+  cbx += drawCheckbox(doc, cbx, cCbY, 2.7, isMobile, 'MOBILE MONEY', 6.1) + 2.6;
+  drawCheckbox(doc, cbx, cCbY, 2.7, isVirement, 'VIREMENT / CARTE', 6.1);
+
+  const cSigW = 35;
+  const cSigX = cInnerX + cInnerW - cSigW;
+  const cSigY = cBoxY + cBoxH - 6.5;
+  doc.setDrawColor(120, 120, 120);
+  doc.setLineWidth(0.25);
+  doc.line(cSigX, cSigY, cSigX + cSigW, cSigY);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.8);
+  doc.setTextColor(...TEXT);
+  doc.text('Signature autorisée', cSigX + cSigW / 2, cSigY + 3.2, { align: 'center' });
+
+  // Tampon rouge « SOLDÉ » centré en bas du volet client si tout est payé
+  if (isSettled) {
+    drawRotatedStamp(doc, cx + cw / 2, cBoxY + cBoxH - 18, 28, 9.5, 10, 'SOLDÉ', RED_STAMP, RED_FILL);
+  } else if (cancelled) {
+    drawRotatedStamp(doc, cx + cw / 2, cBoxY + cBoxH - 18, 32, 9.5, 10, 'ANNULÉ', RED_STAMP, RED_FILL);
   }
 
-  // ── Pied de page ─────────────────────────────────────────────
-  const footY = PAGE_H - 5;
-  doc.setDrawColor(...LINE);
-  doc.setLineWidth(0.2);
-  doc.line(MARGIN, footY - 4, PAGE_W - MARGIN, footY - 4);
-
+  // Pied de page du volet client
+  const footY = PAGE_H - 5.2;
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6);
+  doc.setFontSize(6.6);
   doc.setTextColor(...MUTED);
-  const idLine = [
-    school.short_name,
-    school.registration_number ? `Immatriculation : ${school.registration_number}` : '',
-  ].filter(Boolean).join(' · ');
-  doc.text(idLine || school.name || '', MARGIN, footY);
-  doc.text(`Édité le ${formatDate(new Date().toISOString().slice(0, 10))} par ${printedBy}`, PAGE_W - MARGIN, footY, { align: 'right' });
-  doc.setFont('helvetica', 'italic');
-  doc.setFontSize(6);
-  doc.text(
-    'Ce reçu atteste du règlement effectué. À conserver par l\'élève ou son tuteur.',
-    PAGE_W / 2, footY + 3.5, { align: 'center' },
-  );
+  doc.text(pdfText(`Adresse : ${schoolAddress}`).slice(0, 42), cx, footY);
+  doc.text(schoolName.slice(0, 36), cx + cw / 2, footY, { align: 'center' });
+  doc.text(pdfText(`Téléphone : ${schoolPhone}`).slice(0, 34), cx + cw, footY, { align: 'right' });
 
   return doc;
 }
@@ -524,14 +655,18 @@ function escapeHtml(s: string): string {
  * Avec ligne de découpe et ciseaux ✂, cases à cocher, montant en chiffres et en lettres.
  */
 export function buildReceiptHtml(opts: BuildReceiptOptions): string {
-  const { school, student, payment, academicYearName } = opts;
-  const currency = school.currency || 'GNF';
+  const { school, student, payment, totals, academicYearName } = opts;
+  const currency = school.currency || 'XOF';
   const amountFormatted = formatMoney(payment.amount, currency);
   const amountWords = amountToFrenchWords(payment.amount, currency);
+  const totalDueFormatted = formatMoney(totals?.total_due ?? 0, currency);
+  const totalPaidFormatted = formatMoney(totals?.total_paid ?? 0, currency);
+  const remainingValue = Math.max(0, totals?.remaining_balance ?? 0);
+  const remainingFormatted = formatMoney(remainingValue, currency);
+  const isSettled = (totals?.total_due ?? 0) > 0 && remainingValue <= 0 && payment.status !== 'CANCELLED';
   const dateFormatted = formatDate(payment.payment_date);
 
-  const studentFullName = `${student.last_name || ''} ${student.first_name || ''}`.trim() +
-    (student.matricule ? ` · ${student.matricule}` : '');
+  const studentFullName = `${student.last_name || ''} ${student.first_name || ''}`.trim();
   const studentAddress = (student as any).address || school.address || school.city || school.country || '—';
   const className = student.class_name || 'Sans classe';
 
@@ -562,167 +697,409 @@ export function buildReceiptHtml(opts: BuildReceiptOptions): string {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reçu ${escapeHtml(receiptNumber)} - ${escapeHtml(studentFullName)}</title>
-<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   :root{
     --green:#2bb673;
     --green-light:#e6f8ee;
     --text:#333;
+    --muted:#555;
     --line:#aaa;
   }
   *{box-sizing:border-box;margin:0;padding:0}
+  html,body{
+    width:100%;height:100%;margin:0;padding:0;
+    font-family:'Segoe UI',Arial,sans-serif;color:var(--text);
+    background:#dde3ea;
+  }
   body{
-    min-height:100vh;display:flex;align-items:center;justify-content:center;
-    background:#e9ecee;padding:24px;
-    font-family:'Poppins','Segoe UI',Arial,sans-serif;color:var(--text);
+    display:flex;align-items:center;justify-content:center;
+    overflow:hidden;
   }
+  .stage{
+    display:flex;align-items:center;justify-content:center;
+    width:100%;height:100%;padding:12px;
+  }
+  /* Dimensions exactes A5 Paysage : 210mm × 148mm */
   .receipt{
-    position:relative;width:1200px;height:456px;background:#fff;flex:none;
-    box-shadow:0 24px 30px -14px rgba(0,0,0,.25);
+    position:relative;
+    width:210mm;height:148mm;
+    background:#fff;
+    flex:none;
+    display:grid;
+    grid-template-columns:79mm 131mm;
+    box-shadow:0 16px 36px -12px rgba(15,23,42,.28);
+    transform-origin:center center;
+    overflow:hidden;
   }
-  .divider{position:absolute;left:446px;top:0;bottom:0;border-left:1px dashed #999}
-  .scissors{position:absolute;left:439px;bottom:6px;font-size:16px;background:#fff;line-height:1}
+  .divider{
+    position:absolute;left:79mm;top:0;bottom:0;
+    border-left:1px dashed #999;pointer-events:none;z-index:2;
+  }
+  .scissors{
+    position:absolute;left:calc(79mm - 2.2mm);bottom:2.2mm;
+    font-size:11pt;line-height:1;background:#fff;color:#555;
+    pointer-events:none;z-index:3;
+  }
 
-  .logo{display:flex;align-items:center;gap:6px;font-weight:700;color:#111}
-  .logo svg{width:20px;height:20px}
-  .pill{background:var(--green);color:#fff;border-radius:20px;padding:3px 16px;font-size:12.5px;font-weight:500;white-space:nowrap}
-  .field{background:var(--green-light);border-radius:20px;height:26px;display:flex;align-items:center;padding:0 12px;font-size:12px;font-weight:600;color:#111}
-  .receipt-title{font-weight:700;color:var(--green);letter-spacing:.3px}
+  .pill{
+    background:var(--green);color:#fff;border-radius:999px;
+    padding:1mm 2.6mm;font-size:6.8pt;font-weight:600;
+    white-space:nowrap;flex-shrink:0;position:relative;z-index:1;
+  }
+  .field{
+    background:var(--green-light);border-radius:999px;
+    height:5.6mm;display:flex;align-items:center;
+    padding:0 2.5mm 0 4.2mm;margin-left:-3mm;
+    font-size:6.8pt;font-weight:700;color:#111;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+    min-width:0;flex:1;
+  }
+  .receipt-title{font-weight:700;color:var(--green);letter-spacing:.2mm;line-height:1}
 
-  /* ---------- Office copy (gauche) ---------- */
-  .office{position:absolute;left:0;top:0;width:446px;height:100%}
-  .office .logo{position:absolute;left:34px;top:18px;font-size:15px;font-weight:700;color:#1e293b;max-width:220px;line-height:1.2}
-  .office .info{position:absolute;left:34px;top:40px;font-size:9.5px;line-height:1.35;max-width:220px;color:#555}
-  .office .receipt-title{position:absolute;right:20px;top:18px;font-size:22px}
-  .office .rn{position:absolute;left:274px;top:62px;display:flex;align-items:center;width:150px}
-  .office .dt{position:absolute;left:274px;top:90px;display:flex;align-items:center;width:150px}
-  .office .rn .pill,.office .dt .pill{font-size:11px;padding:2px 12px;position:relative;z-index:1}
-  .office .rn .field,.office .dt .field{flex:1;margin-left:-14px;height:22px;padding-left:18px;font-size:10.5px;font-weight:700;color:#111}
-  .office .box{position:absolute;left:30px;top:130px;width:392px;height:288px}
+  /* ---------- Volet gauche : Copie bureau (79mm) ---------- */
+  .office{
+    width:79mm;height:148mm;
+    padding:5.5mm 4.5mm 5mm 5.5mm;
+    display:flex;flex-direction:column;gap:2.5mm;
+  }
+  .office-top{
+    display:flex;align-items:flex-start;justify-content:space-between;gap:2mm;
+  }
+  .office .school-name{
+    font-size:9.2pt;font-weight:700;color:#1e293b;line-height:1.18;
+    word-break:break-word;
+  }
+  .office .receipt-title{font-size:13pt;flex-shrink:0}
+  .office .info{
+    font-size:6.6pt;line-height:1.35;color:var(--muted);
+    word-break:break-word;
+  }
+  .office .meta{
+    display:flex;flex-direction:column;gap:1.6mm;margin-top:0.5mm;
+  }
+  .office .meta-row{
+    display:flex;align-items:center;width:100%;min-width:0;
+  }
+  .office .box{
+    position:relative;flex:1;margin-top:3.5mm;
+    border:0.5mm solid var(--green);border-radius:3.2mm;
+    padding:7mm 3.5mm 3.5mm 3.5mm;
+    display:flex;flex-direction:column;justify-content:space-between;
+  }
+  .office .box .tag{
+    font-size:9pt;padding:0.9mm 4.8mm;top:-3.4mm;
+  }
+  .office .rows{
+    display:flex;flex-direction:column;gap:4.2mm;
+  }
+  .office .row{font-size:7.6pt}
+  .office .row-wrap .dots{
+    white-space:normal;line-height:1.25;max-height:9mm;overflow:hidden;
+  }
+  .office-bottom{
+    display:flex;flex-direction:column;gap:3.5mm;margin-top:3mm;
+  }
+  .office .checks{
+    display:grid;grid-template-columns:1fr 1fr;gap:1.6mm 2mm;
+  }
+  .office .checks label{font-size:6.2pt;gap:1.3mm}
+  .office .checks i{width:2.6mm;height:2.6mm}
+  .office .sign-wrap{
+    display:flex;justify-content:flex-end;margin-top:4mm;
+  }
+  .office .sign{width:34mm;font-size:6.6pt}
 
-  /* ---------- Client copy (droite) ---------- */
-  .client{position:absolute;left:446px;top:0;right:0;height:100%}
-  .client .receipt-title{position:absolute;left:34px;top:34px;font-size:22px}
-  .client .rn{position:absolute;left:170px;top:38px;display:flex;align-items:center}
-  .client .dt{position:absolute;left:455px;top:38px;display:flex;align-items:center}
-  .client .rn .field{width:170px;margin-left:-14px;height:24px;padding-left:20px;font-size:11px;font-weight:700;color:#111}
-  .client .dt .field{width:190px;margin-left:-14px;height:24px;padding-left:20px;font-size:11px;font-weight:700;color:#111}
-  .client .rn .pill,.client .dt .pill{position:relative;z-index:1;font-size:11px;padding:3px 12px}
-  .client .logo{position:absolute;left:0;right:0;top:108px;justify-content:center;font-size:19px;font-weight:700;letter-spacing:.3px;color:#1e293b;text-align:center}
-  .client .logo svg{width:24px;height:24px}
-  .client .box{position:absolute;left:30px;top:152px;width:704px;height:222px}
-  .client .amount{position:absolute;left:500px;top:76px;width:176px;height:54px;border:2px solid var(--green);border-radius:8px;padding:3px 8px;display:flex;flex-direction:column;justify-content:center}
-  .client .amount .lbl{display:block;font-size:10px;color:var(--green);font-weight:500;line-height:1.2}
-  .client .amount .val{font-size:15px;font-weight:700;color:#222;height:26px;line-height:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .client .footer{position:absolute;left:34px;right:34px;top:412px;display:flex;justify-content:space-between;font-size:10px;color:#555}
+  /* ---------- Volet droit : Reçu client (131mm) ---------- */
+  .client{
+    width:131mm;height:148mm;
+    padding:5.5mm 5.5mm 4.5mm 5.5mm;
+    display:flex;flex-direction:column;gap:2.6mm;
+  }
+  .client-top{
+    display:flex;align-items:center;justify-content:space-between;gap:2.5mm;
+  }
+  .client .receipt-title{font-size:15pt;flex-shrink:0}
+  .client .meta-row{
+    display:flex;align-items:center;min-width:0;
+  }
+  .client .meta-row.rn{flex:1.25;max-width:56mm}
+  .client .meta-row.dt{flex:0.85;max-width:40mm}
+  .client .brand-row{
+    display:flex;align-items:center;justify-content:space-between;gap:4mm;
+    margin-top:1mm;
+  }
+  .client .school-name{
+    flex:1;min-width:0;text-align:center;
+    font-size:12.5pt;font-weight:700;color:#1e293b;
+    letter-spacing:.15mm;line-height:1.18;
+  }
+  .client .amount{
+    flex-shrink:0;width:45mm;min-height:13mm;
+    border:0.5mm solid var(--green);border-radius:2.2mm;
+    padding:1.4mm 2.6mm;display:flex;flex-direction:column;justify-content:center;
+    background:#fff;
+  }
+  .client .amount .lbl{
+    font-size:6.4pt;color:var(--green);font-weight:600;line-height:1.2;
+  }
+  .client .amount .val{
+    font-size:10.5pt;font-weight:700;color:#111;line-height:1.25;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .client .box{
+    position:relative;flex:1;margin-top:3.8mm;
+    border:0.5mm solid var(--green);border-radius:3.5mm;
+    padding:8mm 4.5mm 4mm 4.5mm;
+    display:flex;flex-direction:column;justify-content:space-between;
+  }
+  .client .box .tag{
+    font-size:10pt;padding:1.1mm 7.5mm;top:-3.8mm;
+  }
+  .client .rows{
+    display:flex;flex-direction:column;gap:4.2mm;
+  }
+  .client .row{font-size:8.6pt}
+  .client .row-wrap .dots{
+    white-space:normal;line-height:1.3;max-height:10mm;overflow:hidden;
+  }
+  .client .row-split{
+    display:flex;align-items:flex-end;gap:4mm;
+  }
+  .client .row-split .half{
+    display:flex;align-items:flex-end;flex:1;min-width:0;
+  }
+  .client .summary{
+    display:grid;grid-template-columns:repeat(3,1fr);gap:2.5mm;
+    margin-top:3.5mm;padding:2.2mm 3mm;
+    border-radius:2.2mm;background:#f4fbf7;border:0.3mm solid #b7e4c7;
+  }
+  .client .summary-item{
+    display:flex;flex-direction:column;gap:0.6mm;min-width:0;
+  }
+  .client .summary-item:not(:first-child){
+    border-left:0.25mm solid #cde8d7;padding-left:2.8mm;
+  }
+  .client .summary-lbl{
+    font-size:6.2pt;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.1mm;
+    white-space:nowrap;
+  }
+  .client .summary-val{
+    font-size:8.4pt;font-weight:700;color:#1e293b;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis;
+  }
+  .client .summary-val.paid{color:#15803d}
+  .client .summary-val.due{color:#b91c1c}
+  .client .summary-val.settled{color:#15803d}
+  .client-bottom{
+    display:flex;align-items:flex-end;justify-content:space-between;gap:4mm;
+    margin-top:3mm;
+  }
+  .client .checks{
+    display:flex;flex-wrap:wrap;gap:2mm 3mm;align-items:center;
+  }
+  .client .checks label{font-size:6.6pt;gap:1.3mm}
+  .client .checks i{width:2.8mm;height:2.8mm}
+  .client .sign{width:38mm;font-size:7.2pt;flex-shrink:0}
+  .stamp-sold{
+    position:absolute;left:50%;bottom:13mm;z-index:2;
+    padding:1.1mm 4.5mm;
+    border:0.65mm solid #b91c1c;border-radius:1.6mm;
+    outline:0.25mm solid #b91c1c;outline-offset:-1.1mm;
+    color:#b91c1c;background:rgba(254,226,226,0.45);
+    font-size:10.5pt;font-weight:800;letter-spacing:0.6mm;line-height:1.1;
+    text-transform:uppercase;
+    transform:translateX(-50%) rotate(-10deg);
+    opacity:0.88;
+    pointer-events:none;
+    -webkit-print-color-adjust:exact;
+    print-color-adjust:exact;
+  }
+  .client .footer{
+    display:flex;align-items:center;justify-content:space-between;gap:3mm;
+    font-size:6.8pt;color:var(--muted);padding:0 1mm;
+  }
+  .client .footer span{
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
 
-  /* ---------- Cadres communs ---------- */
-  .box{border:2px solid var(--green);border-radius:14px;padding:0 16px}
-  .box .tag{position:absolute;top:-18px;left:50%;transform:translateX(-50%);background:var(--green);color:#fff;border-radius:20px;text-align:center;font-weight:500}
-  .office .box .tag{font-size:16px;padding:3px 22px;top:-14px}
-  .client .box .tag{font-size:17px;padding:4px 38px;top:-17px}
-  .row{display:flex;align-items:flex-end;font-size:13px;color:#444}
-  .row .lbl{font-weight:500;color:#333;white-space:nowrap;margin-right:6px}
-  .row .dots{flex:1;border-bottom:1px dotted var(--line);margin-left:4px;min-height:16px;min-width:20px;padding:0 6px 1px 6px;font-weight:600;color:#111;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .office .row{position:absolute;left:16px;right:16px;font-size:12.5px}
-  .office .r1{top:44px}.office .r2{top:78px}.office .r3{top:112px}.office .r4{top:146px}.office .r5{top:180px}
-  .client .row{position:absolute;left:14px;right:14px}
-  .client .r1{top:46px}.client .r2{top:74px}.client .r3{top:102px}.client .r4{top:130px}
-  .client .r3 .half{display:flex;align-items:flex-end;flex:1;min-width:0}
-  .checks{display:flex;gap:10px;align-items:center;position:absolute}
-  .checks label{display:flex;align-items:center;gap:4px;font-size:10px;color:#333}
-  .checks i{display:inline-block;width:10px;height:10px;border:1px solid #666;border-radius:1px;cursor:pointer}
-  .checks i.on::after{content:"✓";display:block;font-size:10px;line-height:9px;text-align:center;color:var(--green);font-style:normal;font-weight:700}
-  .office .checks{left:14px;bottom:8px}
-  .office .checks label{font-size:8px}
-  .office .checks i{width:8px;height:8px}
-  .client .checks{left:14px;top:158px}
-  .sign{position:absolute;text-align:center;font-size:10.5px;border-top:1px solid #888;padding-top:2px;color:#333}
-  .office .sign{right:16px;bottom:6px;width:98px;font-size:9px}
-  .client .sign{right:30px;top:178px;width:132px}
+  /* ---------- Éléments communs ---------- */
+  .box .tag{
+    position:absolute;left:50%;transform:translateX(-50%);
+    background:var(--green);color:#fff;border-radius:999px;
+    text-align:center;font-weight:600;white-space:nowrap;
+  }
+  .row{display:flex;align-items:flex-end;color:#444;min-width:0}
+  .row .lbl{font-weight:500;color:#333;white-space:nowrap;margin-right:1.5mm;flex-shrink:0}
+  .row .dots{
+    flex:1;border-bottom:0.25mm dotted var(--line);
+    min-height:4mm;min-width:6mm;padding:0 1.4mm 0.4mm 1.4mm;
+    font-weight:600;color:#111;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .checks label{display:flex;align-items:center;color:#333;white-space:nowrap}
+  .checks i{
+    display:inline-flex;align-items:center;justify-content:center;
+    border:0.25mm solid #666;border-radius:0.4mm;cursor:pointer;flex-shrink:0;
+  }
+  .checks i.on::after{
+    content:"✓";font-size:7pt;line-height:1;color:var(--green);font-style:normal;font-weight:700;
+  }
+  .sign{
+    text-align:center;border-top:0.25mm solid #777;
+    padding-top:0.9mm;color:#333;white-space:nowrap;
+  }
 
-  [contenteditable]:hover{outline:1px dashed rgba(43,182,115,.7);outline-offset:2px;cursor:text}
-  [contenteditable]:focus{outline:2px solid var(--green);outline-offset:2px}
+  [contenteditable]:hover{outline:1px dashed rgba(43,182,115,.7);outline-offset:1px;cursor:text}
+  [contenteditable]:focus{outline:1.5px solid var(--green);outline-offset:1px}
+
+  @page{size:A5 landscape;margin:0}
   @media print{
-    body{display:block;min-height:0;background:none;padding:0;margin:0}
-    .receipt{box-shadow:none;transform:scale(.65);transform-origin:0 0;margin-left:2mm}
+    html,body{
+      width:210mm;height:148mm;background:#fff !important;
+      display:block;overflow:visible;
+    }
+    .stage{display:block;width:210mm;height:148mm;padding:0;margin:0}
+    .receipt{
+      width:210mm;height:148mm;
+      box-shadow:none !important;
+      transform:none !important;
+      margin:0 !important;
+      page-break-inside:avoid;
+      break-inside:avoid;
+      -webkit-print-color-adjust:exact;
+      print-color-adjust:exact;
+    }
     [contenteditable]:hover,[contenteditable]:focus{outline:none}
-    @page{size:A5 landscape;margin:0}
   }
 </style>
 </head>
 <body>
+<div class="stage">
+  <div class="receipt" id="receipt">
+    <div class="divider"></div>
+    <div class="scissors">✂</div>
 
-<div class="receipt">
-  <div class="divider"></div>
-  <div class="scissors">✂</div>
-
-  <!-- ================= OFFICE COPY ================= -->
-  <div class="office">
-    <div class="logo">${schoolName}</div>
-    <div class="info" contenteditable="true">Adresse : ${schoolAddress || '—'}<br>E-mail : ${schoolEmail || '—'}<br>Téléphone : ${schoolPhone || '—'}</div>
-    <div class="receipt-title" contenteditable="true">REÇU</div>
-    <div class="rn"><span class="pill" contenteditable="true">N° de reçu</span><div class="field" contenteditable="true">${escapeHtml(receiptNumber)}</div></div>
-    <div class="dt"><span class="pill" contenteditable="true">Date</span><div class="field" contenteditable="true">${escapeHtml(dateFormatted)}</div></div>
-
-    <div class="box">
-      <span class="tag" contenteditable="true">Copie bureau</span>
-      <div class="row r1"><span class="lbl" contenteditable="true">Nom</span><span class="dots" contenteditable="true">${escapeHtml(studentFullName)}</span></div>
-      <div class="row r2"><span class="lbl" contenteditable="true">Adresse</span><span class="dots" contenteditable="true">${escapeHtml(studentAddress)}</span></div>
-      <div class="row r3"><span class="lbl" contenteditable="true">Montant</span><span class="dots" contenteditable="true">${escapeHtml(amountFormatted)}</span></div>
-      <div class="row r4"><span class="lbl" contenteditable="true">En lettres</span><span class="dots" contenteditable="true">${escapeHtml(amountWords)}</span></div>
-      <div class="row r5"><span class="lbl" contenteditable="true">Au titre de</span><span class="dots" contenteditable="true">${escapeHtml(feeTitle)}</span></div>
-      <div class="checks">
-        <label><i class="${isEspeces ? 'on' : ''}"></i><span contenteditable="true">ESPÈCES</span></label>
-        <label><i class="${isCheque ? 'on' : ''}"></i><span contenteditable="true">CHÈQUE</span></label>
-        <label><i class="${isMobile ? 'on' : ''}"></i><span contenteditable="true">MOBILE MONEY</span></label>
-        <label><i class="${isVirement ? 'on' : ''}"></i><span contenteditable="true">VIREMENT / CARTE</span></label>
+    <!-- ================= OFFICE COPY ================= -->
+    <div class="office">
+      <div class="office-top">
+        <div class="school-name" contenteditable="true">${schoolName}</div>
+        <div class="receipt-title" contenteditable="true">REÇU</div>
       </div>
-      <div class="sign" contenteditable="true">Signature autorisée</div>
+      <div class="info" contenteditable="true">Adresse : ${schoolAddress || '—'}<br>E-mail : ${schoolEmail || '—'}<br>Téléphone : ${schoolPhone || '—'}</div>
+      <div class="meta">
+        <div class="meta-row"><span class="pill" contenteditable="true">N° de reçu</span><div class="field" contenteditable="true">${escapeHtml(receiptNumber)}</div></div>
+        <div class="meta-row"><span class="pill" contenteditable="true">Date</span><div class="field" contenteditable="true">${escapeHtml(dateFormatted)}</div></div>
+      </div>
+
+      <div class="box">
+        <span class="tag" contenteditable="true">Copie bureau</span>
+        <div class="rows">
+          <div class="row"><span class="lbl" contenteditable="true">Nom</span><span class="dots" contenteditable="true">${escapeHtml(studentFullName)}</span></div>
+          <div class="row"><span class="lbl" contenteditable="true">Adresse</span><span class="dots" contenteditable="true">${escapeHtml(studentAddress)}</span></div>
+          <div class="row"><span class="lbl" contenteditable="true">Montant</span><span class="dots" contenteditable="true">${escapeHtml(amountFormatted)}</span></div>
+          <div class="row row-wrap"><span class="lbl" contenteditable="true">En lettres</span><span class="dots" contenteditable="true">${escapeHtml(amountWords)}</span></div>
+          <div class="row row-wrap"><span class="lbl" contenteditable="true">Au titre de</span><span class="dots" contenteditable="true">${escapeHtml(feeTitle)}</span></div>
+        </div>
+        <div class="office-bottom">
+          <div class="checks">
+            <label><i class="${isEspeces ? 'on' : ''}"></i><span contenteditable="true">ESPÈCES</span></label>
+            <label><i class="${isCheque ? 'on' : ''}"></i><span contenteditable="true">CHÈQUE</span></label>
+            <label><i class="${isMobile ? 'on' : ''}"></i><span contenteditable="true">MOBILE MONEY</span></label>
+            <label><i class="${isVirement ? 'on' : ''}"></i><span contenteditable="true">VIREMENT / CARTE</span></label>
+          </div>
+          <div class="sign-wrap">
+            <div class="sign" contenteditable="true">Signature autorisée</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= CLIENT COPY ================= -->
+    <div class="client">
+      <div class="client-top">
+        <div class="receipt-title" contenteditable="true">REÇU</div>
+        <div class="meta-row rn"><span class="pill" contenteditable="true">N° de reçu</span><div class="field" contenteditable="true">${escapeHtml(receiptNumber)}</div></div>
+        <div class="meta-row dt"><span class="pill" contenteditable="true">Date</span><div class="field" contenteditable="true">${escapeHtml(dateFormatted)}</div></div>
+      </div>
+
+      <div class="brand-row">
+        <div class="school-name" contenteditable="true">${schoolName}</div>
+        <div class="amount">
+          <span class="lbl" contenteditable="true">Montant en chiffres</span>
+          <div class="val" contenteditable="true">${escapeHtml(amountFormatted)}</div>
+        </div>
+      </div>
+
+      <div class="box">
+        <span class="tag" contenteditable="true">Reçu de paiement</span>
+        <div class="rows">
+          <div class="row"><span class="lbl" contenteditable="true">Nom</span><span class="dots" contenteditable="true">${escapeHtml(studentFullName)}</span></div>
+          <div class="row"><span class="lbl" contenteditable="true">Adresse</span><span class="dots" contenteditable="true">${escapeHtml(studentAddress)}</span></div>
+          <div class="row row-split">
+            <div class="half" style="flex:0.9"><span class="lbl" contenteditable="true">Classe</span><span class="dots" contenteditable="true">${escapeHtml(className)}</span></div>
+            <div class="half" style="flex:1.1"><span class="lbl" contenteditable="true">Au titre de</span><span class="dots" contenteditable="true">${escapeHtml(feeTitle)}</span></div>
+          </div>
+          <div class="row row-wrap"><span class="lbl" contenteditable="true">En lettres</span><span class="dots" contenteditable="true">${escapeHtml(amountWords)}</span></div>
+          <div class="summary">
+            <div class="summary-item">
+              <span class="summary-lbl" contenteditable="true">Total à payer</span>
+              <span class="summary-val" contenteditable="true">${escapeHtml(totalDueFormatted)}</span>
+            </div>
+            <div class="summary-item">
+              <span class="summary-lbl" contenteditable="true">Déjà payé</span>
+              <span class="summary-val paid" contenteditable="true">${escapeHtml(totalPaidFormatted)}</span>
+            </div>
+            <div class="summary-item">
+              <span class="summary-lbl" contenteditable="true">Reste à payer</span>
+              <span class="summary-val ${remainingValue > 0 ? 'due' : 'settled'}" contenteditable="true">${escapeHtml(remainingFormatted)}</span>
+            </div>
+          </div>
+        </div>
+        <div class="client-bottom">
+          <div class="checks">
+            <label><i class="${isEspeces ? 'on' : ''}"></i><span contenteditable="true">ESPÈCES</span></label>
+            <label><i class="${isCheque ? 'on' : ''}"></i><span contenteditable="true">CHÈQUE</span></label>
+            <label><i class="${isMobile ? 'on' : ''}"></i><span contenteditable="true">MOBILE MONEY</span></label>
+            <label><i class="${isVirement ? 'on' : ''}"></i><span contenteditable="true">VIREMENT / CARTE</span></label>
+          </div>
+          <div class="sign" contenteditable="true">Signature autorisée</div>
+        </div>
+        ${isSettled ? '<div class="stamp-sold">SOLDÉ</div>' : ''}
+      </div>
+
+      <div class="footer">
+        <span contenteditable="true">Adresse : ${schoolAddress || '—'}</span>
+        <span contenteditable="true">${schoolName}</span>
+        <span contenteditable="true">Téléphone : ${schoolPhone || '—'}</span>
+      </div>
     </div>
   </div>
-
-  <!-- ================= CLIENT COPY ================= -->
-  <div class="client">
-    <div class="receipt-title" contenteditable="true">REÇU</div>
-    <div class="rn"><span class="pill" contenteditable="true">N° de reçu</span><div class="field" contenteditable="true">${escapeHtml(receiptNumber)}</div></div>
-    <div class="dt"><span class="pill" contenteditable="true">Date</span><div class="field" contenteditable="true">${escapeHtml(dateFormatted)}</div></div>
-
-    <div class="logo"><span>${schoolName}</span></div>
-    <div class="amount"><span class="lbl" contenteditable="true">Montant en chiffres</span><div class="val" contenteditable="true">${escapeHtml(amountFormatted)}</div></div>
-
-    <div class="box">
-      <span class="tag" contenteditable="true">Reçu de paiement</span>
-      <div class="row r1"><span class="lbl" contenteditable="true">Nom</span><span class="dots" contenteditable="true">${escapeHtml(studentFullName)}</span></div>
-      <div class="row r2"><span class="lbl" contenteditable="true">Adresse</span><span class="dots" contenteditable="true">${escapeHtml(studentAddress)}</span></div>
-      <div class="row r3">
-        <div class="half" style="flex:1.05"><span class="lbl" contenteditable="true">Classe</span><span class="dots" contenteditable="true">${escapeHtml(className)}</span></div>
-        <div class="half" style="flex:.95;margin-left:8px"><span class="lbl" contenteditable="true">Au titre de</span><span class="dots" contenteditable="true">${escapeHtml(feeTitle)}</span></div>
-      </div>
-      <div class="row r4"><span class="lbl" contenteditable="true">En lettres</span><span class="dots" contenteditable="true">${escapeHtml(amountWords)}</span></div>
-      <div class="checks">
-        <label><i class="${isEspeces ? 'on' : ''}"></i><span contenteditable="true">ESPÈCES</span></label>
-        <label><i class="${isCheque ? 'on' : ''}"></i><span contenteditable="true">CHÈQUE</span></label>
-        <label><i class="${isMobile ? 'on' : ''}"></i><span contenteditable="true">MOBILE MONEY</span></label>
-        <label><i class="${isVirement ? 'on' : ''}"></i><span contenteditable="true">VIREMENT / CARTE</span></label>
-      </div>
-      <div class="sign" contenteditable="true">Signature autorisée</div>
-    </div>
-
-    <div class="footer">
-      <span contenteditable="true">Adresse : ${schoolAddress || '—'}</span>
-      <span contenteditable="true">${schoolName}</span>
-      <span contenteditable="true">Téléphone : ${schoolPhone || '—'}</span>
-    </div>
-  </div>
-
 </div>
 
 <script>
-  // Cases à cocher : un clic coche / décoche
   document.querySelectorAll('.checks i').forEach(function(b){
     b.addEventListener('click',function(){b.classList.toggle('on')});
   });
+
+  function fitReceipt(){
+    var el = document.getElementById('receipt');
+    if(!el) return;
+    if(window.matchMedia && window.matchMedia('print').matches){
+      el.style.transform = '';
+      return;
+    }
+    var padX = 24, padY = 24;
+    var availW = Math.max(100, window.innerWidth - padX);
+    var availH = Math.max(100, window.innerHeight - padY);
+    var scale = Math.min(availW / el.offsetWidth, availH / el.offsetHeight, 1.35);
+    el.style.transform = 'scale(' + scale.toFixed(4) + ')';
+  }
+  window.addEventListener('resize', fitReceipt);
+  window.addEventListener('beforeprint', function(){
+    var el = document.getElementById('receipt');
+    if(el) el.style.transform = 'none';
+  });
+  window.addEventListener('afterprint', fitReceipt);
+  fitReceipt();
 </script>
 </body>
 </html>`;
