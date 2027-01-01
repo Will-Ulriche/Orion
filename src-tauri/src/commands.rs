@@ -43,6 +43,32 @@ pub fn record_mutation(
 // rejette une requête dès qu'une colonne inconnue y figure.
 const REMOTE_COLUMNS: &[(&str, &[&str])] = &[
     (
+        "schools",
+        &[
+            "id",
+            "name",
+            "short_name",
+            "logo_url",
+            "stamp_url",
+            "signature_url",
+            "address",
+            "city",
+            "country",
+            "phone_primary",
+            "phone_secondary",
+            "email",
+            "website",
+            "currency",
+            "timezone",
+            "ministry_name",
+            "head_title",
+            "head_name",
+            "slogan",
+            "registration_number",
+            "updated_at",
+        ],
+    ),
+    (
         "academic_years",
         &[
             "id",
@@ -2045,7 +2071,8 @@ pub fn save_school_settings(
             currency = ?10, timezone = ?11,
             logo_url = ?12, stamp_url = ?13, signature_url = ?14,
             ministry_name = ?15, head_title = ?16, head_name = ?17,
-            slogan = ?18, registration_number = ?19
+            slogan = ?18, registration_number = ?19,
+            updated_at = CURRENT_TIMESTAMP
          WHERE id = ?20",
         rusqlite::params![
             get("name").unwrap_or(""),
@@ -2072,8 +2099,14 @@ pub fn save_school_settings(
     )
     .map_err(|e| format!("Erreur SQLite UPDATE schools: {}", e))?;
 
-    // Note : les paramètres de l'école sont locaux uniquement.
-    // La table 'schools' n'est pas synchronisée via l'outbox.
+    // Synchronise les paramètres et l'identité visuelle (logo, cachet, signature...)
+    // vers Supabase via l'outbox. On utilise UPDATE (PATCH ?id=eq.<id>) car la
+    // création/suppression d'école reste réservée au SUPER_ADMIN côté RLS.
+    if school_id != "school-1" {
+        if let Ok(sync_payload) = remote_payload(&conn, "schools", &school_id) {
+            let _ = record_mutation(&conn, &school_id, "schools", &school_id, "UPDATE", &sync_payload);
+        }
+    }
 
     conn.execute(
         "INSERT INTO audit_logs (id, school_id, action, entity_type, new_data) VALUES (?1, ?2, ?3, ?4, ?5)",

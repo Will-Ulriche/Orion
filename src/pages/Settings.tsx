@@ -231,8 +231,9 @@ export default function Settings() {
       }));
       window.dispatchEvent(new Event('orion:school-changed'));
 
-      // Propagation best-effort vers le cloud : la direction et la
-      // super-administration partagent ainsi les mêmes informations.
+      // Propagation vers le cloud : la direction et les autres postes
+      // partagent ainsi les mêmes informations et l'identité visuelle.
+      // (En cas de mode hors-ligne, l'outbox Rust reprendra automatiquement le relais.)
       if (schoolId && schoolId !== 'school-1') {
         updateSchoolSettings(schoolId, {
           name: formData.name,
@@ -246,6 +247,14 @@ export default function Settings() {
           website: formData.website || null,
           currency: formData.currency || null,
           timezone: formData.timezone || null,
+          logo_url: formData.logo_url ?? '',
+          stamp_url: formData.stamp_url ?? '',
+          signature_url: formData.signature_url ?? '',
+          ministry_name: formData.ministry_name || null,
+          head_title: formData.head_title || null,
+          head_name: formData.head_name || null,
+          slogan: formData.slogan || null,
+          registration_number: formData.registration_number || null,
         }).catch(err => console.warn('Propagation cloud des paramètres échouée:', err));
       }
     } catch (err) {

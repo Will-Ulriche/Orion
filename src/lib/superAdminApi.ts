@@ -550,6 +550,14 @@ export interface SchoolSettingsInput {
   website?: string | null;
   currency?: string | null;
   timezone?: string | null;
+  logo_url?: string | null;
+  stamp_url?: string | null;
+  signature_url?: string | null;
+  ministry_name?: string | null;
+  head_title?: string | null;
+  head_name?: string | null;
+  slogan?: string | null;
+  registration_number?: string | null;
 }
 
 /**
